@@ -1589,6 +1589,7 @@ async fn execute(
         write,
         table_partition_cols.to_vec(),
         log_store.object_store(Some(operation_id)),
+        log_store.config().location(),
         Some(snapshot.table_properties().target_file_size()),
         None,
         writer_properties.clone(),

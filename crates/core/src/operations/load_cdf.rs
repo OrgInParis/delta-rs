@@ -479,11 +479,18 @@ impl CdfLoadBuilder {
         source: ParquetSource,
         groups: ScalarPartitionMap,
     ) -> DeltaResult<Arc<dyn ExecutionPlan>> {
+        let is_empty = groups.is_empty();
         let scan = DataSourceExec::from_data_source(
             FileScanConfigBuilder::new(self.log_store.object_store_url(), Arc::new(source))
                 .with_file_groups(groups.into_values().map(FileGroup::from).collect())
                 .build(),
         );
+        if is_empty {
+            // CDF unions can have no files for one change category. Preserve
+            // the native empty relation, whose single partition satisfies
+            // downstream sort requirements; a zero-partition leaf does not.
+            return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(scan.schema())));
+        }
         Ok(Arc::new(crate::delta_datafusion::cdf::physical::CdfScanExec::new(
             scan,
             self.log_store.transaction_url(None)?,

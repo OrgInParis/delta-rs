@@ -27,6 +27,7 @@ use crate::operations::{
     merge::{barrier::MergeBarrierExec, validation::MergeValidationExec},
     update,
 };
+use crate::operations::write::physical::{DeltaWriteExec, WriteSinkTransport};
 
 const MAGIC: &[u8] = b"DELTA-EXEC\0";
 
@@ -38,6 +39,10 @@ struct Envelope {
 
 #[derive(Serialize, Deserialize)]
 enum Operator {
+    Write {
+        config: WriteSinkTransport,
+        contains_cdc: bool,
+    },
     Scan(ScanTransport),
     Cdf(CdfTransport),
     Validation {
@@ -50,6 +55,7 @@ enum Operator {
     MergeBarrier {
         column: String,
         expression: Vec<u8>,
+        observation_id: uuid::Uuid,
     },
     MergeValidation {
         column: String,
@@ -58,6 +64,7 @@ enum Operator {
     },
     Observer {
         id: String,
+        observation_id: uuid::Uuid,
     },
 }
 
@@ -90,7 +97,9 @@ impl DeltaExecutionCodec {
                 .physical_expr_to_proto(expr, codec)
                 .map(|p| p.encode_to_vec())
         };
-        let operator = if let Some(scan) = ScanTransport::capture(plan.as_ref())? {
+        let operator = if let Some(node) = plan.downcast_ref::<DeltaWriteExec>() {
+            Operator::Write { config: node.config.clone(), contains_cdc: node.contains_cdc }
+        } else if let Some(scan) = ScanTransport::capture(plan.as_ref())? {
             Operator::Scan(scan)
         } else if let Some(scan) = plan.downcast_ref::<CdfScanExec>() {
             Operator::Cdf(CdfTransport::capture(scan, converter, codec)?)
@@ -108,6 +117,7 @@ impl DeltaExecutionCodec {
             Operator::MergeBarrier {
                 column,
                 expression: expr(&expression)?,
+                observation_id: node.observation_id(),
             }
         } else if let Some(node) = plan.downcast_ref::<MergeValidationExec>() {
             let (column, ordinal, expression) = node.transport_fields();
@@ -124,6 +134,7 @@ impl DeltaExecutionCodec {
             )?;
             Operator::Observer {
                 id: node.id().to_owned(),
+                observation_id: node.observation_id(),
             }
         } else {
             return Err(DataFusionError::NotImplemented(format!(
@@ -132,7 +143,7 @@ impl DeltaExecutionCodec {
             )));
         };
         let payload = serde_json::to_vec(&Envelope {
-            version: 1,
+            version: 2,
             operator,
         })
         .map_err(invalid)?;
@@ -154,7 +165,7 @@ impl DeltaExecutionCodec {
             .strip_prefix(MAGIC)
             .ok_or_else(|| invalid("missing discriminator"))?;
         let envelope: Envelope = serde_json::from_slice(payload).map_err(invalid)?;
-        if envelope.version != 1 {
+        if envelope.version != 2 {
             return Err(invalid(format!("unsupported version {}", envelope.version)));
         }
         if let Operator::Scan(scan) = envelope.operator {
@@ -178,6 +189,9 @@ impl DeltaExecutionCodec {
             )
         };
         match envelope.operator {
+            Operator::Write { config, contains_cdc } => Ok(Arc::new(
+                DeltaWriteExec::from_transport(input.clone(), config, contains_cdc)
+            )),
             Operator::Cdf(_) => unreachable!(),
             Operator::Validation { expression, schema } => Ok(Arc::new(
                 DataValidationExec::try_new(input.clone(), expr(expression)?, Some(schema))?,
@@ -185,11 +199,11 @@ impl DeltaExecutionCodec {
             Operator::ColumnMapping { schema } => Ok(Arc::new(
                 ColumnMappingExec::from_physical_schema(input.clone(), schema)?,
             )),
-            Operator::MergeBarrier { column, expression } => Ok(Arc::new(MergeBarrierExec::new(
+            Operator::MergeBarrier { column, expression, observation_id } => Ok(Arc::new(MergeBarrierExec::new(
                 input.clone(),
                 Arc::new(column),
                 expr(expression)?,
-            ))),
+            ).with_observation_id(observation_id))),
             Operator::MergeValidation {
                 column,
                 ordinal,
@@ -200,7 +214,12 @@ impl DeltaExecutionCodec {
                 Arc::new(column),
                 Arc::new(ordinal),
             ))),
-            Operator::Observer { id } => observer(&id, inputs),
+            Operator::Observer { id, observation_id } => {
+                let node = observer(&id, inputs)?;
+                let node = node.downcast_ref::<MetricObserverExec>()
+                    .ok_or_else(|| invalid("native observer factory returned a different operator"))?;
+                Ok(Arc::new(node.with_observation_id(observation_id)))
+            },
             Operator::Scan(_) => unreachable!(),
         }
     }

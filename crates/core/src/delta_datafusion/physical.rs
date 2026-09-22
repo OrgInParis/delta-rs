@@ -28,6 +28,7 @@ pub(crate) struct MetricObserverExec {
     id: String,
     metrics: ExecutionPlanMetricsSet,
     update: MetricObserverFunction,
+    observation_id: uuid::Uuid,
 }
 
 impl MetricObserverExec {
@@ -37,6 +38,7 @@ impl MetricObserverExec {
             id,
             metrics: ExecutionPlanMetricsSet::new(),
             update: f,
+            observation_id: uuid::Uuid::new_v4(),
         }
     }
 
@@ -55,6 +57,24 @@ impl MetricObserverExec {
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    pub(crate) fn observation_id(&self) -> uuid::Uuid {
+        self.observation_id
+    }
+
+    pub(crate) fn with_observation_id(&self, id: uuid::Uuid) -> Self {
+        let mut node = Self::new(self.id.clone(), self.parent.clone(), self.update);
+        node.observation_id = id;
+        node
+    }
+
+    pub(crate) fn restore_counts(&self, counts: &std::collections::BTreeMap<String, usize>) {
+        for (name, count) in counts {
+            datafusion::physical_plan::metrics::MetricBuilder::new(&self.metrics)
+                .global_counter(name.clone())
+                .add(*count);
+        }
     }
 }
 
@@ -129,7 +149,9 @@ impl ExecutionPlan for MetricObserverExec {
         children: Vec<Arc<dyn ExecutionPlan>>,
         _options: ReplaceChildrenOptions,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        MetricObserverExec::try_new(self.id.clone(), &children, self.update)
+        let node = MetricObserverExec::try_new(self.id.clone(), &children, self.update)?;
+        let node = node.downcast_ref::<Self>().expect("native observer constructor");
+        Ok(Arc::new(node.with_observation_id(self.observation_id)))
     }
 
     fn with_new_children(

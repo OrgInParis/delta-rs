@@ -39,6 +39,33 @@ impl ObjectStoreFactory for S3ObjectStoreFactory {
         url: &Url,
         config: &StorageConfig,
     ) -> DeltaResult<(ObjectStoreRef, Path)> {
+        self.parse_url_opts_with_sdk(url, config, None)
+    }
+}
+
+impl S3ObjectStoreFactory {
+    /// Construct the native S3 backend with an explicitly selected renewable
+    /// AWS credential provider. Reuses the same transport configuration,
+    /// credential cache and S3 conditional-write behavior as ordinary opens.
+    /// No credential values are copied into storage options.
+    pub fn parse_url_with_credentials(
+        &self,
+        url: &Url,
+        config: &StorageConfig,
+        credentials: crate::SharedCredentialsProvider,
+    ) -> DeltaResult<(ObjectStoreRef, Path)> {
+        let sdk = aws_config::SdkConfig::builder()
+            .credentials_provider(credentials)
+            .build();
+        self.parse_url_opts_with_sdk(url, config, Some(sdk))
+    }
+
+    fn parse_url_opts_with_sdk(
+        &self,
+        url: &Url,
+        config: &StorageConfig,
+        sdk: Option<aws_config::SdkConfig>,
+    ) -> DeltaResult<(ObjectStoreRef, Path)> {
         let options = self.with_env_s3(&config.raw);
 
         // All S3-likes should start their builder the same way
@@ -64,7 +91,9 @@ impl ObjectStoreFactory for S3ObjectStoreFactory {
         }
 
         let s3_options = S3StorageOptions::from_map(&options)?;
-        if is_aws(&options) {
+        if let Some(sdk) = sdk {
+            builder = builder.with_credentials(Arc::new(AWSForObjectStore::new(sdk)));
+        } else if is_aws(&options) {
             debug!("Detected AWS S3 Storage options, resolving AWS credentials");
 
             let sdk_config =

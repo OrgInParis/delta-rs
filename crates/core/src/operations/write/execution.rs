@@ -279,6 +279,10 @@ pub struct WriteSinkConfig {
     pub partition_columns: Vec<String>,
     /// Already-authorized table-relative store. This handle is never serialized.
     pub object_store: ObjectStoreRef,
+    /// Canonical root corresponding to the authorized, table-relative store.
+    /// Workers resolve this through their configured object-store registry;
+    /// the URL contains no credentials and grants no access by itself.
+    pub store_root: url::Url,
     /// Native target size for produced data files.
     pub target_file_size: Option<NonZeroU64>,
     /// Native writer batch size override.
@@ -348,9 +352,41 @@ pub async fn execute_write_locally(
     contains_cdc: bool,
 ) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)> {
     if contains_cdc {
-        write_cdc_plan(session, plan, config).await
+        write_cdc_plan(session.task_ctx(), plan, config, None).await
     } else {
-        write_data_plan(session, plan, config).await
+        write_data_plan(session.task_ctx(), plan, config, None).await
+    }
+}
+
+/// Write exactly one assigned physical partition with the existing native
+/// writers. Distribution and partition assignment belong to the caller. This
+/// entry point does not repartition or execute sibling task partitions.
+pub async fn execute_write_partition(
+    context: Arc<datafusion::execution::TaskContext>,
+    plan: Arc<dyn ExecutionPlan>,
+    partition: usize,
+    config: WriteSinkConfig,
+    contains_cdc: bool,
+) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)> {
+    if contains_cdc {
+        write_cdc_plan(context, plan, config, Some(partition)).await
+    } else {
+        write_data_plan(context, plan, config, Some(partition)).await
+    }
+}
+
+fn writer_streams(
+    plan: Arc<dyn ExecutionPlan>,
+    context: Arc<datafusion::execution::TaskContext>,
+    partition: Option<usize>,
+    repartition: bool,
+) -> DeltaResult<Vec<SendableRecordBatchStream>> {
+    match partition {
+        Some(partition) => Ok(vec![plan.execute(partition, context)?]),
+        None => {
+            let plan = if repartition { repartition_for_writers(plan)? } else { plan };
+            Ok(execute_stream_partitioned(plan, context)?)
+        }
     }
 }
 
@@ -391,12 +427,17 @@ pub(crate) async fn write_execution_plan_cdc(
     plan: Arc<dyn ExecutionPlan>,
     partition_columns: Vec<String>,
     object_store: ObjectStoreRef,
+    store_root: &url::Url,
     target_file_size: Option<NonZeroU64>,
     write_batch_size: Option<usize>,
     writer_properties: Option<WriterProperties>,
     writer_stats_config: WriterStatsConfig,
 ) -> DeltaResult<Vec<Action>> {
     let cdc_store = Arc::new(PrefixStore::new(object_store, "_change_data"));
+    let mut cdc_root = store_root.clone();
+    cdc_root.path_segments_mut().map_err(|_| DeltaTableError::Generic(
+        "Delta write root cannot contain path segments".into()
+    ))?.pop_if_empty().push("_change_data").push("");
 
     Ok(write_execution_plan(
         snapshot,
@@ -404,6 +445,7 @@ pub(crate) async fn write_execution_plan_cdc(
         plan,
         partition_columns,
         cdc_store,
+        &cdc_root,
         target_file_size,
         write_batch_size,
         writer_properties,
@@ -438,6 +480,7 @@ pub(crate) async fn write_execution_plan(
     plan: Arc<dyn ExecutionPlan>,
     partition_columns: Vec<String>,
     object_store: ObjectStoreRef,
+    store_root: &url::Url,
     target_file_size: Option<NonZeroU64>,
     write_batch_size: Option<usize>,
     writer_properties: Option<WriterProperties>,
@@ -449,6 +492,7 @@ pub(crate) async fn write_execution_plan(
         plan,
         partition_columns,
         object_store,
+        store_root,
         target_file_size,
         write_batch_size,
         writer_properties,
@@ -468,6 +512,7 @@ pub(crate) async fn write_execution_plan_v2(
     plan: Arc<dyn ExecutionPlan>,
     partition_columns: Vec<String>,
     object_store: ObjectStoreRef,
+    store_root: &url::Url,
     target_file_size: Option<NonZeroU64>,
     write_batch_size: Option<usize>,
     writer_properties: Option<WriterProperties>,
@@ -513,6 +558,7 @@ pub(crate) async fn write_execution_plan_v2(
     let sink_config = WriteSinkConfig {
         partition_columns,
         object_store,
+        store_root: store_root.clone(),
         target_file_size,
         write_batch_size,
         writer_properties,
@@ -571,6 +617,7 @@ pub(crate) async fn write_exec_plan(
     let sink_config = WriteSinkConfig {
         partition_columns: table_config.metadata().partition_columns().to_vec(),
         object_store,
+        store_root: log_store.config().location().clone(),
         target_file_size,
         write_batch_size: None,
         writer_properties: Some(writer_properties),
@@ -865,9 +912,10 @@ fn repartition_for_writers(plan: Arc<dyn ExecutionPlan>) -> DeltaResult<Arc<dyn 
 }
 
 async fn write_data_plan(
-    session: &dyn Session,
+    context: Arc<datafusion::execution::TaskContext>,
     plan: Arc<dyn ExecutionPlan>,
     sink_config: WriteSinkConfig,
+    partition: Option<usize>,
 ) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)> {
     let WriteSinkConfig {
         partition_columns,
@@ -877,6 +925,7 @@ async fn write_data_plan(
         writer_properties,
         writer_stats_config,
         column_mapping,
+        ..
     } = sink_config;
     let (plan, partition_columns, random_prefix_length) =
         apply_column_mapping_to_plan(plan, partition_columns, &column_mapping)?;
@@ -919,8 +968,7 @@ async fn write_data_plan(
         // the full corpus the process reached 124.4 GB of anonymous RSS
         // against a 104 GiB pool limit and was killed. The width is worth
         // having; it needs to be capped.
-        let plan = repartition_for_writers(plan)?;
-        let partition_streams = execute_stream_partitioned(plan, session.task_ctx())?;
+        let partition_streams = writer_streams(plan, context, partition, true)?;
         let scan_start = std::time::Instant::now();
         let (adds, stream_metrics) =
             write_streams_parallel(partition_streams, object_store, config).await?;
@@ -939,8 +987,7 @@ async fn write_data_plan(
         return Ok((actions, metrics));
     }
 
-    let plan = repartition_for_writers(plan)?;
-    let partition_streams = execute_stream_partitioned(plan, session.task_ctx())?;
+    let partition_streams = writer_streams(plan, context, partition, true)?;
     let scan_start = std::time::Instant::now();
 
     let (all_adds, stream_metrics) =
@@ -960,9 +1007,10 @@ async fn write_data_plan(
 }
 
 async fn write_cdc_plan(
-    session: &dyn Session,
+    context: Arc<datafusion::execution::TaskContext>,
     plan: Arc<dyn ExecutionPlan>,
     sink_config: WriteSinkConfig,
+    partition: Option<usize>,
 ) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)> {
     let WriteSinkConfig {
         partition_columns,
@@ -972,6 +1020,7 @@ async fn write_cdc_plan(
         writer_properties,
         writer_stats_config,
         column_mapping,
+        ..
     } = sink_config;
     let (plan, partition_columns, random_prefix_length) =
         apply_column_mapping_to_plan(plan, partition_columns, &column_mapping)?;
@@ -1044,7 +1093,7 @@ async fn write_cdc_plan(
             Ok::<(Vec<Add>, u64), DeltaTableError>((adds, total_write_ms))
         });
 
-        let partition_streams = execute_stream_partitioned(plan, session.task_ctx())?;
+        let partition_streams = writer_streams(plan, context, partition, false)?;
         let mut worker_handles = Vec::with_capacity(partition_streams.len());
         let scan_start = std::time::Instant::now();
 
@@ -1186,8 +1235,7 @@ async fn write_cdc_plan(
         return Ok((actions, metrics));
     }
 
-    let plan = repartition_for_writers(plan)?;
-    let partition_streams = execute_stream_partitioned(plan, session.task_ctx())?;
+    let partition_streams = writer_streams(plan, context, partition, true)?;
     let scan_start = std::time::Instant::now();
     let mut join_set = JoinSet::new();
 

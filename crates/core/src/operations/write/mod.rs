@@ -67,6 +67,8 @@ use crate::protocol::{DeltaOperation, SaveMode};
 /// Configuration types controlling how data and statistics are written.
 pub mod configs;
 pub mod execution;
+pub mod physical;
+mod writer_properties;
 pub(crate) mod generated_columns;
 pub(crate) mod metrics;
 mod plan;
@@ -572,6 +574,7 @@ impl std::future::IntoFuture for WriteBuilder {
                     source_plan.clone(),
                     partition_columns.clone(),
                     this.log_store.object_store(Some(operation_id)).clone(),
+                    this.log_store.config().location(),
                     target_file_size,
                     write_batch_size,
                     writer_properties,

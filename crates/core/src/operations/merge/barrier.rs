@@ -47,6 +47,7 @@ pub struct MergeBarrierExec {
     file_column: Arc<String>,
     survivors: BarrierSurvivorSet,
     expr: Arc<dyn PhysicalExpr>,
+    observation_id: uuid::Uuid,
 }
 
 impl MergeBarrierExec {
@@ -64,12 +65,22 @@ impl MergeBarrierExec {
             file_column,
             survivors: Arc::new(DashSet::new()),
             expr,
+            observation_id: uuid::Uuid::new_v4(),
         }
     }
 
     /// Files that have modifications to them and need to removed from the delta log
     pub fn survivors(&self) -> BarrierSurvivorSet {
         self.survivors.clone()
+    }
+
+    pub(crate) fn observation_id(&self) -> uuid::Uuid {
+        self.observation_id
+    }
+
+    pub(crate) fn with_observation_id(mut self, id: uuid::Uuid) -> Self {
+        self.observation_id = id;
+        self
     }
 }
 
@@ -114,7 +125,7 @@ impl ExecutionPlan for MergeBarrierExec {
             children[0].clone(),
             self.file_column.clone(),
             self.expr.clone(),
-        )))
+        ).with_observation_id(self.observation_id)))
     }
 
     fn with_new_children(
