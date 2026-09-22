@@ -50,6 +50,9 @@ pub struct MergeBarrierExec {
 }
 
 impl MergeBarrierExec {
+    pub(crate) fn transport_fields(&self) -> (String, Arc<dyn PhysicalExpr>) {
+        (self.file_column.as_ref().clone(), self.expr.clone())
+    }
     /// Create a new MergeBarrierExec Node
     pub fn new(
         input: Arc<dyn ExecutionPlan>,

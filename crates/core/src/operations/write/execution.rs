@@ -264,20 +264,94 @@ fn max_concurrent_writers() -> usize {
 }
 
 /// Metrics captured from execution
-#[derive(Debug, Default)]
-pub(crate) struct WriteExecutionPlanMetrics {
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WriteExecutionPlanMetrics {
+    /// Elapsed scan time, excluding the concurrent writers' critical path.
     pub scan_time_ms: u64,
+    /// Native writer time on the execution's critical path.
     pub write_time_ms: u64,
 }
 
-struct WriteSinkConfig {
-    partition_columns: Vec<String>,
-    object_store: ObjectStoreRef,
-    target_file_size: Option<NonZeroU64>,
-    write_batch_size: Option<usize>,
-    writer_properties: Option<WriterProperties>,
-    writer_stats_config: WriterStatsConfig,
-    column_mapping: Option<ColumnMappingState>,
+/// Native file-writer settings supplied after Delta has planned validation.
+#[derive(Clone)]
+pub struct WriteSinkConfig {
+    /// Logical table partition columns; native column mapping resolves names.
+    pub partition_columns: Vec<String>,
+    /// Already-authorized table-relative store. This handle is never serialized.
+    pub object_store: ObjectStoreRef,
+    /// Native target size for produced data files.
+    pub target_file_size: Option<NonZeroU64>,
+    /// Native writer batch size override.
+    pub write_batch_size: Option<usize>,
+    /// Exact Parquet writer settings for this operation.
+    pub writer_properties: Option<WriterProperties>,
+    /// Native Delta statistics selection.
+    pub writer_stats_config: WriterStatsConfig,
+    pub(crate) column_mapping: Option<ColumnMappingState>,
+}
+
+impl std::fmt::Debug for WriteSinkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteSinkConfig")
+            .field("partition_columns", &self.partition_columns)
+            .field("target_file_size", &self.target_file_size)
+            .field("write_batch_size", &self.write_batch_size)
+            .field("column_mapping", &self.column_mapping.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Injected file execution, after native validation has been added and before
+/// native commit construction. This does not grant access or commit a table.
+/// Distributed implementations must return only winning attempt actions and
+/// restore native operation observations before returning to the builder.
+#[async_trait::async_trait]
+pub trait WriteExecutor: std::fmt::Debug + Send + Sync {
+    /// Execute the validated plan and return native file actions before commit.
+    async fn execute(
+        &self,
+        session: &dyn Session,
+        plan: Arc<dyn ExecutionPlan>,
+        config: WriteSinkConfig,
+        contains_cdc: bool,
+    ) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)>;
+}
+
+/// A typed SessionConfig extension, scoped to the native execution session.
+#[derive(Debug, Clone)]
+pub struct WriteExecution(pub Arc<dyn WriteExecutor>);
+
+async fn execute_write(
+    session: &dyn Session,
+    plan: Arc<dyn ExecutionPlan>,
+    config: WriteSinkConfig,
+    contains_cdc: bool,
+) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)> {
+    match session.config().get_extension::<WriteExecution>() {
+        Some(execution) => {
+            execution
+                .0
+                .execute(session, plan, config, contains_cdc)
+                .await
+        }
+        None => execute_write_locally(session, plan, config, contains_cdc).await,
+    }
+}
+
+/// Execute an already validated write with native writers. Worker sessions use
+/// this explicitly so an installed coordinator hook cannot resubmit recursively.
+/// Callers must retain the native validation plan supplied to WriteExecutor.
+pub async fn execute_write_locally(
+    session: &dyn Session,
+    plan: Arc<dyn ExecutionPlan>,
+    config: WriteSinkConfig,
+    contains_cdc: bool,
+) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)> {
+    if contains_cdc {
+        write_cdc_plan(session, plan, config).await
+    } else {
+        write_data_plan(session, plan, config).await
+    }
 }
 
 /// Apply column mapping to a write plan: wrap it so its batches are emitted physically, translate
@@ -447,11 +521,7 @@ pub(crate) async fn write_execution_plan_v2(
             .and_then(|s| ColumnMappingState::from_table_config(s.table_configuration())),
     };
 
-    if !contains_cdc {
-        write_data_plan(session, plan, sink_config).await
-    } else {
-        write_cdc_plan(session, plan, sink_config).await
-    }
+    execute_write(session, plan, sink_config, contains_cdc).await
 }
 
 fn drop_internal_column(
@@ -508,11 +578,7 @@ pub(crate) async fn write_exec_plan(
         column_mapping: ColumnMappingState::from_table_config(table_config),
     };
 
-    if write_as_cdc {
-        write_cdc_plan(session, exec, sink_config).await
-    } else {
-        write_data_plan(session, exec, sink_config).await
-    }
+    execute_write(session, exec, sink_config, write_as_cdc).await
 }
 
 /// Drain one or more streams through a single [`DeltaWriter`].

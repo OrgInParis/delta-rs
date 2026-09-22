@@ -86,6 +86,7 @@ mod expr_adapter;
 mod narrow;
 mod plan;
 mod replay;
+pub(crate) mod transport;
 
 type ScanMetadataStream = Pin<Box<dyn Stream<Item = Result<ScanMetadata, DeltaTableError>> + Send>>;
 type PublicFileIdMap = HashMap<String, String>;

@@ -10,6 +10,7 @@ use crate::kernel::{Add, AddCDCFile, DeletionVectorDescriptor, Remove, Version};
 
 /// Scan-related types and helpers for reading Change Data Feed (CDF) batches.
 pub mod scan;
+pub(crate) mod physical;
 mod scan_utils;
 
 /// Change type column name

@@ -478,12 +478,17 @@ impl CdfLoadBuilder {
         &self,
         source: ParquetSource,
         groups: ScalarPartitionMap,
-    ) -> Arc<DataSourceExec> {
-        DataSourceExec::from_data_source(
+    ) -> DeltaResult<Arc<dyn ExecutionPlan>> {
+        let scan = DataSourceExec::from_data_source(
             FileScanConfigBuilder::new(self.log_store.object_store_url(), Arc::new(source))
                 .with_file_groups(groups.into_values().map(FileGroup::from).collect())
                 .build(),
-        )
+        );
+        Ok(Arc::new(crate::delta_datafusion::cdf::physical::CdfScanExec::new(
+            scan,
+            self.log_store.transaction_url(None)?,
+            self.log_store.object_store_url(),
+        )))
     }
 
     async fn create_file_groups<F: FileAction>(
@@ -672,9 +677,9 @@ impl CdfLoadBuilder {
             remove_source = remove_source.with_predicate(Arc::clone(filters));
         }
 
-        let cdc_scan = self.create_data_source(cdc_source, cdc_file_groups);
-        let add_scan = self.create_data_source(add_source, add_file_groups);
-        let remove_scan = self.create_data_source(remove_source, remove_file_groups);
+        let cdc_scan = self.create_data_source(cdc_source, cdc_file_groups)?;
+        let add_scan = self.create_data_source(add_source, add_file_groups)?;
+        let remove_scan = self.create_data_source(remove_source, remove_file_groups)?;
         let union_scan = UnionExec::try_new(vec![cdc_scan, add_scan, remove_scan])?;
 
         // We project the union in the order of the input_schema + cdc cols at the end

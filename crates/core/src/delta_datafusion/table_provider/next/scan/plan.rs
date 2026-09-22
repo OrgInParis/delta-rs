@@ -44,7 +44,7 @@ use crate::kernel::{Scan, Snapshot};
 ///
 /// This centralizes all schema and file id visibility decisions for a single
 /// `TableProvider::scan` request so planning and execution do not rederive them independently.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ProjectedScanContract {
     /// Logical data schema after removing temporary predicate only columns and internal metadata.
     pub(crate) result_schema: SchemaRef,
@@ -223,6 +223,8 @@ impl ProjectedScanContract {
 pub(crate) struct KernelScanPlan {
     /// Wrapped kernel scan to produce logical file stream
     pub(crate) scan: Arc<Scan>,
+    /// Original logical kernel predicate, retained for exact plan reconstruction.
+    pub(crate) scan_predicate: Option<PredicateRef>,
     /// Query scoped contract shared across planning and execution.
     pub(crate) contract: ProjectedScanContract,
     /// Physical schema used for Parquet reads and predicate evaluation.
@@ -325,6 +327,7 @@ impl KernelScanPlan {
         let evaluator_output_schema = Arc::clone(scan.logical_schema());
         Ok(Self {
             scan,
+            scan_predicate,
             contract,
             parquet_read_schema,
             parquet_predicate_schema,
@@ -359,6 +362,7 @@ impl KernelScanPlan {
             build_parquet_predicate_schema(&parquet_read_schema, &contract.file_id_field);
         Ok(Some(Self {
             scan: Arc::clone(&self.scan),
+            scan_predicate: self.scan_predicate.clone(),
             contract,
             parquet_read_schema,
             parquet_predicate_schema,

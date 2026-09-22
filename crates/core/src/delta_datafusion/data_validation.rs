@@ -473,6 +473,9 @@ pub struct DataValidationExec {
 }
 
 impl DataValidationExec {
+    pub(crate) fn transport_expression(&self) -> Arc<dyn PhysicalExpr> {
+        self.check_expression.clone()
+    }
     /// Create a new [`DataValidationExec`] if there are any predicates to apply
     /// otherwise return the input execution plan as-is.
     pub fn try_new_with_predicates(

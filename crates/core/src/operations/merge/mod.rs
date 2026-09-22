@@ -105,9 +105,9 @@ use crate::table::state::DeltaTableState;
 use crate::{DeltaResult, DeltaTable, DeltaTableError};
 use delta_kernel::table_features::ColumnMappingMode;
 
-mod barrier;
+pub(crate) mod barrier;
 mod filter;
-mod validation;
+pub(crate) mod validation;
 
 const SOURCE_COLUMN: &str = "__delta_rs_source";
 const TARGET_COLUMN: &str = "__delta_rs_target";
@@ -760,71 +760,10 @@ impl ExtensionPlanner for MergeMetricExtensionPlanner {
         session_state: &dyn Session,
         planning_ctx: &PhysicalPlanningContext,
     ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
-        if let Some(metric_observer) = node.as_any().downcast_ref::<MetricObserver>() {
-            if metric_observer.id.eq(SOURCE_COUNT_ID) {
-                return Ok(Some(MetricObserverExec::try_new(
-                    SOURCE_COUNT_ID.into(),
-                    physical_inputs,
-                    |batch, metrics| {
-                        MetricBuilder::new(metrics)
-                            .global_counter(SOURCE_COUNT_METRIC)
-                            .add(batch.num_rows());
-                    },
-                )?));
-            }
-
-            if metric_observer.id.eq(TARGET_COUNT_ID) {
-                return Ok(Some(MetricObserverExec::try_new(
-                    TARGET_COUNT_ID.into(),
-                    physical_inputs,
-                    |batch, metrics| {
-                        MetricBuilder::new(metrics)
-                            .global_counter(TARGET_COUNT_METRIC)
-                            .add(batch.num_rows());
-                    },
-                )?));
-            }
-
-            if metric_observer.id.eq(OUTPUT_COUNT_ID) {
-                return Ok(Some(MetricObserverExec::try_new(
-                    OUTPUT_COUNT_ID.into(),
-                    physical_inputs,
-                    |batch, metrics| {
-                        MetricBuilder::new(metrics)
-                            .global_counter(TARGET_INSERTED_METRIC)
-                            .add(
-                                batch
-                                    .column_by_name(TARGET_INSERT_COLUMN)
-                                    .unwrap()
-                                    .null_count(),
-                            );
-                        MetricBuilder::new(metrics)
-                            .global_counter(TARGET_UPDATED_METRIC)
-                            .add(
-                                batch
-                                    .column_by_name(TARGET_UPDATE_COLUMN)
-                                    .unwrap()
-                                    .null_count(),
-                            );
-                        MetricBuilder::new(metrics)
-                            .global_counter(TARGET_DELETED_METRIC)
-                            .add(
-                                batch
-                                    .column_by_name(TARGET_DELETE_COLUMN)
-                                    .unwrap()
-                                    .null_count(),
-                            );
-                        MetricBuilder::new(metrics)
-                            .global_counter(TARGET_COPY_METRIC)
-                            .add(
-                                batch
-                                    .column_by_name(TARGET_COPY_COLUMN)
-                                    .unwrap()
-                                    .null_count(),
-                            );
-                    },
-                )?));
-            }
+        if let Some(observer) = node.as_any().downcast_ref::<MetricObserver>()
+            && let Some(exec) = metric_observer(&observer.id, physical_inputs)?
+        {
+            return Ok(Some(exec));
         }
 
         if let Some(validation) = node.as_any().downcast_ref::<MergeValidation>() {
@@ -6685,4 +6624,77 @@ mod tests {
         "+----+-------+------------+--------------+-----------------+",
         ], &batches }
     }
+}
+
+/// Reconstruct a native metric observer without transporting a function pointer.
+pub(crate) fn metric_observer(
+    id: &str,
+    physical_inputs: &[Arc<dyn ExecutionPlan>],
+) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
+    if id.eq(SOURCE_COUNT_ID) {
+        return Ok(Some(MetricObserverExec::try_new(
+            SOURCE_COUNT_ID.into(),
+            physical_inputs,
+            |batch, metrics| {
+                MetricBuilder::new(metrics)
+                    .global_counter(SOURCE_COUNT_METRIC)
+                    .add(batch.num_rows());
+            },
+        )?));
+    }
+
+    if id.eq(TARGET_COUNT_ID) {
+        return Ok(Some(MetricObserverExec::try_new(
+            TARGET_COUNT_ID.into(),
+            physical_inputs,
+            |batch, metrics| {
+                MetricBuilder::new(metrics)
+                    .global_counter(TARGET_COUNT_METRIC)
+                    .add(batch.num_rows());
+            },
+        )?));
+    }
+
+    if id.eq(OUTPUT_COUNT_ID) {
+        return Ok(Some(MetricObserverExec::try_new(
+            OUTPUT_COUNT_ID.into(),
+            physical_inputs,
+            |batch, metrics| {
+                MetricBuilder::new(metrics)
+                    .global_counter(TARGET_INSERTED_METRIC)
+                    .add(
+                        batch
+                            .column_by_name(TARGET_INSERT_COLUMN)
+                            .unwrap()
+                            .null_count(),
+                    );
+                MetricBuilder::new(metrics)
+                    .global_counter(TARGET_UPDATED_METRIC)
+                    .add(
+                        batch
+                            .column_by_name(TARGET_UPDATE_COLUMN)
+                            .unwrap()
+                            .null_count(),
+                    );
+                MetricBuilder::new(metrics)
+                    .global_counter(TARGET_DELETED_METRIC)
+                    .add(
+                        batch
+                            .column_by_name(TARGET_DELETE_COLUMN)
+                            .unwrap()
+                            .null_count(),
+                    );
+                MetricBuilder::new(metrics)
+                    .global_counter(TARGET_COPY_METRIC)
+                    .add(
+                        batch
+                            .column_by_name(TARGET_COPY_COLUMN)
+                            .unwrap()
+                            .null_count(),
+                    );
+            },
+        )?));
+    }
+
+    Ok(None)
 }

@@ -96,6 +96,7 @@ mod file_id;
 mod find_files;
 pub mod logical;
 pub mod physical;
+pub mod physical_codec;
 pub mod planner;
 mod scoped_object_store;
 mod session;

@@ -397,19 +397,12 @@ impl ExtensionPlanner for DeleteMetricExtensionPlanner {
         _session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
-        if let Some(metric_observer) = node.as_any().downcast_ref::<MetricObserver>()
-            && (metric_observer.id.eq(SOURCE_COUNT_ID) || metric_observer.id.eq(RESCUED_COUNT_ID))
+        if let Some(observer) = node.as_any().downcast_ref::<MetricObserver>()
+            && let Some(exec) = metric_observer(&observer.id, physical_inputs)?
         {
-            return Ok(Some(MetricObserverExec::try_new(
-                metric_observer.id.clone(),
-                physical_inputs,
-                |batch, metrics| {
-                    MetricBuilder::new(metrics)
-                        .global_counter(SOURCE_COUNT_METRIC)
-                        .add(batch.num_rows());
-                },
-            )?));
+            return Ok(Some(exec));
         }
+
         Ok(None)
     }
 }
@@ -2835,4 +2828,23 @@ mod tests {
 
         Ok(())
     }
+}
+
+/// Reconstruct a native metric observer without transporting a function pointer.
+pub(crate) fn metric_observer(
+    id: &str,
+    physical_inputs: &[Arc<dyn ExecutionPlan>],
+) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
+    if (id.eq(SOURCE_COUNT_ID) || id.eq(RESCUED_COUNT_ID)) {
+        return Ok(Some(MetricObserverExec::try_new(
+            id.to_owned(),
+            physical_inputs,
+            |batch, metrics| {
+                MetricBuilder::new(metrics)
+                    .global_counter(SOURCE_COUNT_METRIC)
+                    .add(batch.num_rows());
+            },
+        )?));
+    }
+    Ok(None)
 }

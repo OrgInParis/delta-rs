@@ -221,6 +221,13 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Capture the already pinned kernel metadata for physical-plan transport.
+    /// This does not load a newer snapshot or serialize an engine or credentials.
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn from_kernel_for_transport(inner: Arc<KernelSnapshot>) -> Self {
+        Self { inner, config: DeltaTableConfig::default(), materialized_files: None }
+    }
+
     /// Build a snapshot of the table at `table_root` using the provided kernel `engine`.
     ///
     /// When `version` is `None` the latest available version is loaded. This is the engine-aware

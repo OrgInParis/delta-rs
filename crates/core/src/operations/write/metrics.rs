@@ -8,7 +8,6 @@ use datafusion::physical_plan::{ExecutionPlan, metrics::MetricBuilder};
 use datafusion::{
     catalog::Session,
     physical_planner::{ExtensionPlanner, PhysicalPlanner},
-    prelude::Expr,
 };
 
 use crate::delta_datafusion::{logical::MetricObserver, physical::MetricObserverExec};
@@ -36,19 +35,29 @@ impl ExtensionPlanner for WriteMetricExtensionPlanner {
         _session_state: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
-        if let Some(metric_observer) = node.as_any().downcast_ref::<MetricObserver>()
-            && metric_observer.id.eq(SOURCE_COUNT_ID)
-        {
-            return Ok(Some(MetricObserverExec::try_new(
-                SOURCE_COUNT_ID.into(),
-                physical_inputs,
-                |batch, metrics| {
-                    MetricBuilder::new(metrics)
-                        .global_counter(SOURCE_COUNT_METRIC)
-                        .add(batch.num_rows());
-                },
-            )?));
+        if let Some(observer) = node.as_any().downcast_ref::<MetricObserver>() {
+            return metric_observer(&observer.id, physical_inputs);
         }
         Ok(None)
     }
+}
+
+/// Shared by the native planner and physical transport. Keep the native
+/// callback here; serialized plans carry its identity, never a function pointer.
+pub(crate) fn metric_observer(
+    id: &str,
+    physical_inputs: &[Arc<dyn ExecutionPlan>],
+) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
+    if id != SOURCE_COUNT_ID {
+        return Ok(None);
+    }
+    Ok(Some(MetricObserverExec::try_new(
+        SOURCE_COUNT_ID.into(),
+        physical_inputs,
+        |batch, metrics| {
+            MetricBuilder::new(metrics)
+                .global_counter(SOURCE_COUNT_METRIC)
+                .add(batch.num_rows());
+        },
+    )?))
 }

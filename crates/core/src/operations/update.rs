@@ -240,27 +240,12 @@ impl ExtensionPlanner for UpdateMetricExtensionPlanner {
         _session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
-        if let Some(metric_observer) = node.as_any().downcast_ref::<MetricObserver>()
-            && metric_observer.id.eq(UPDATE_COUNT_ID)
+        if let Some(observer) = node.as_any().downcast_ref::<MetricObserver>()
+            && let Some(exec) = metric_observer(&observer.id, physical_inputs)?
         {
-            return Ok(Some(MetricObserverExec::try_new(
-                UPDATE_COUNT_ID.into(),
-                physical_inputs,
-                |batch, metrics| {
-                    let array = batch.column_by_name(UPDATE_PREDICATE_COLNAME).unwrap();
-                    let copied_rows = array.null_count();
-                    let num_updated = array.len() - copied_rows;
-
-                    MetricBuilder::new(metrics)
-                        .global_counter(UPDATE_ROW_COUNT)
-                        .add(num_updated);
-
-                    MetricBuilder::new(metrics)
-                        .global_counter(COPIED_ROW_COUNT)
-                        .add(copied_rows);
-                },
-            )?));
+            return Ok(Some(exec));
         }
+
         Ok(None)
     }
 }
@@ -554,4 +539,31 @@ impl std::future::IntoFuture for UpdateBuilder {
             ))
         })
     }
+}
+
+/// Reconstruct a native metric observer without transporting a function pointer.
+pub(crate) fn metric_observer(
+    id: &str,
+    physical_inputs: &[Arc<dyn ExecutionPlan>],
+) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
+    if id.eq(UPDATE_COUNT_ID) {
+        return Ok(Some(MetricObserverExec::try_new(
+            UPDATE_COUNT_ID.into(),
+            physical_inputs,
+            |batch, metrics| {
+                let array = batch.column_by_name(UPDATE_PREDICATE_COLNAME).unwrap();
+                let copied_rows = array.null_count();
+                let num_updated = array.len() - copied_rows;
+
+                MetricBuilder::new(metrics)
+                    .global_counter(UPDATE_ROW_COUNT)
+                    .add(num_updated);
+
+                MetricBuilder::new(metrics)
+                    .global_counter(COPIED_ROW_COUNT)
+                    .add(copied_rows);
+            },
+        )?));
+    }
+    Ok(None)
 }
