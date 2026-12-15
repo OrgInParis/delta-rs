@@ -332,8 +332,12 @@ impl TableProviderBuilder {
         self
     }
 
-    /// Add a row index column to scan output.
-    pub(crate) fn with_row_index_column(mut self, row_index_column: impl ToString) -> Self {
+    /// Append the zero-based physical row offset within its source file.
+    ///
+    /// Offsets are scoped to a file in a particular snapshot. Pair this
+    /// column with [`Self::with_file_column`] to distinguish records from
+    /// different files. The requested name must be absent from the schema.
+    pub fn with_row_index_column(mut self, row_index_column: impl ToString) -> Self {
         self.row_index_column = Some(row_index_column.to_string());
         self
     }
@@ -954,6 +958,55 @@ mod tests {
         assert!(
             replay_ops.iter().all(|op| !op.is_log_replay_read()),
             "expected loaded table provider scan to reuse seeded snapshot state, got {replay_ops:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_row_index_distinguishes_equal_records_after_filtering() {
+        let table = create_in_memory_id_table().await.unwrap();
+        let data = RecordBatch::try_from_iter_with_nullable(vec![(
+            "id",
+            Arc::new(Int64Array::from(vec![5, 8, 8])) as ArrayRef,
+            true,
+        )])
+        .unwrap();
+        let table = table.write(vec![data]).await.unwrap();
+        let ctx = crate::delta_datafusion::create_session().into_inner();
+        let provider = table
+            .table_provider()
+            .with_file_column("file_id")
+            .with_row_index_column("offset_in_file")
+            .await
+            .unwrap();
+        ctx.register_table("items", provider).unwrap();
+        let batches = ctx
+            .sql("SELECT offset_in_file FROM items WHERE id = 8 AND file_id IS NOT NULL")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let mut offsets = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::UInt64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>();
+        offsets.sort_unstable();
+        assert_eq!(offsets, vec![1, 2]);
+        assert!(
+            table
+                .table_provider()
+                .with_row_index_column("id")
+                .await
+                .is_err()
         );
     }
 
