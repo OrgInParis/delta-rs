@@ -109,6 +109,7 @@ pub struct UnloadedCreate {
     version: Version,
     metadata: Metadata,
     protocol: Protocol,
+    in_commit_timestamp: Option<i64>,
 }
 
 impl UnloadedCreate {
@@ -125,6 +126,11 @@ impl UnloadedCreate {
     /// The exact protocol action committed at version zero.
     pub fn protocol(&self) -> &Protocol {
         &self.protocol
+    }
+
+    /// The in-commit timestamp of version zero in milliseconds, if the protocol has the feature.
+    pub fn in_commit_timestamp(&self) -> Option<i64> {
+        self.in_commit_timestamp
     }
 }
 
@@ -459,10 +465,12 @@ impl CreateBuilder {
         })
         .await?;
 
+        let commit_info = post_commit.data.commit_info();
         Ok(UnloadedCreate {
             version: post_commit.version,
             metadata,
             protocol,
+            in_commit_timestamp: commit_info.and_then(|info| info.in_commit_timestamp),
         })
     }
 }
@@ -597,6 +605,7 @@ mod tests {
             .as_i64()
             .unwrap();
         assert!((before..=chrono::Utc::now().timestamp_millis()).contains(&timestamp));
+        assert_eq!(created.in_commit_timestamp(), Some(timestamp));
         assert_eq!(
             actions
                 .iter()

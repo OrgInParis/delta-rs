@@ -596,8 +596,7 @@ impl CommitData {
         Ok(bytes::Bytes::from(jsons.join("\n")))
     }
 
-    #[cfg(test)]
-    fn commit_info(&self) -> Option<&CommitInfo> {
+    pub(crate) fn commit_info(&self) -> Option<&CommitInfo> {
         self.actions.iter().find_map(|action| match action {
             Action::CommitInfo(info) => Some(info),
             _ => None,
