@@ -229,9 +229,14 @@ impl ProtocolChecker {
 
     /// Check if delta-rs can write to the given delta table.
     pub fn can_write_to(&self, snapshot: &dyn TableReference) -> Result<(), TransactionError> {
+        self.can_write_to_protocol(snapshot.protocol())
+    }
+
+    /// Check whether delta-rs can write a table carrying the given protocol.
+    pub fn can_write_to_protocol(&self, protocol: &Protocol) -> Result<(), TransactionError> {
         // NOTE: writers must always support all required reader features
-        self.can_read_from(snapshot)?;
-        let min_writer_version = snapshot.protocol().min_writer_version();
+        self.can_read_from_protocol(protocol)?;
+        let min_writer_version = protocol.min_writer_version();
 
         let required_features: Option<HashSet<TableFeature>> = match min_writer_version {
             0 | 1 => None,
@@ -240,7 +245,7 @@ impl ProtocolChecker {
             4 => Some(WRITER_V4.clone()),
             5 => Some(WRITER_V5.clone()),
             6 => Some(WRITER_V6.clone()),
-            _ => snapshot.protocol().writer_features_set(),
+            _ => protocol.writer_features_set(),
         };
 
         trace!("my writer features: {:?}", self.writer_features);
@@ -257,6 +262,29 @@ impl ProtocolChecker {
         Ok(())
     }
 
+    /// Check the domain metadata actions of a commit.
+    ///
+    /// The table must list the `domainMetadata` writer feature, and a commit may hold at most one
+    /// action for a domain, see
+    /// <https://github.com/delta-io/delta/blob/master/PROTOCOL.md#domain-metadata>.
+    fn check_domain_metadata(
+        &self,
+        snapshot: &EagerSnapshot,
+        actions: &[Action],
+    ) -> Result<(), TransactionError> {
+        let mut domains = HashSet::new();
+        for action in actions {
+            if let Action::DomainMetadata(metadata) = action
+                && !domains.insert(metadata.domain.as_str())
+            {
+                return Err(TransactionError::ConflictingDomainMetadata {
+                    domain: metadata.domain.clone(),
+                });
+            }
+        }
+        self.check_can_write_feature(snapshot, !domains.is_empty(), TableFeature::DomainMetadata)
+    }
+
     pub fn can_commit(
         &self,
         snapshot: &dyn TableReference,
@@ -264,6 +292,7 @@ impl ProtocolChecker {
         operation: &DeltaOperation,
     ) -> Result<(), TransactionError> {
         self.can_write_to(snapshot)?;
+        self.check_domain_metadata(snapshot.eager_snapshot(), actions)?;
 
         // https://github.com/delta-io/delta/blob/master/PROTOCOL.md#append-only-tables
         let append_only_enabled = if snapshot.protocol().min_writer_version() < 2 {

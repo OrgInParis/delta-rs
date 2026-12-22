@@ -940,6 +940,24 @@ impl TableFeatures {
     }
 }
 
+/// Add table features to a protocol that no table has yet, and raise its versions as the features
+/// require.
+///
+/// A catalog states the protocol of a table that it manages before the table exists. The first
+/// commit of such a table must hold the catalog's features and those of the caller, because
+/// [`add_feature`](crate::operations::add_feature) needs a table that already exists.
+pub fn protocol_with_table_features(protocol: Protocol, features: &[TableFeatures]) -> Protocol {
+    let (reader_features, writer_features): (Vec<Option<TableFeature>>, Vec<Option<TableFeature>>) =
+        features
+            .iter()
+            .map(TableFeatures::to_reader_writer_features)
+            .unzip();
+    ProtocolInner::from_kernel(&protocol)
+        .append_reader_features(reader_features.into_iter().flatten())
+        .append_writer_features(writer_features.into_iter().flatten())
+        .as_kernel()
+}
+
 ///Storage type of deletion vector
 #[derive(Serialize, Deserialize, Copy, Clone, Debug, PartialEq, Eq, Default)]
 #[non_exhaustive]

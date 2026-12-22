@@ -94,7 +94,7 @@ use serde::{Deserialize, Serialize};
 use self::conflict_checker::{TransactionInfo, WinningCommitSummary};
 use crate::errors::DeltaTableError;
 use crate::kernel::{
-    Action, Add, CommitInfo, EagerSnapshot, IsolationLevel, Metadata, Protocol, ProtocolExt,
+    Action, Add, CommitInfo, DomainMetadata, EagerSnapshot, IsolationLevel, Metadata, Protocol,
     Transaction, Version,
 };
 use crate::logstore::ObjectStoreRef;
@@ -125,6 +125,7 @@ pub(crate) const DEFAULT_RETRIES: usize = 15;
 // Keep this list aligned with validate_reserved_commit_metadata in python/src/lib.rs.
 const RESERVED_COMMIT_INFO_KEYS: &[&str] = &[
     "timestamp",
+    "inCommitTimestamp",
     "userId",
     "userName",
     "operation",
@@ -178,6 +179,10 @@ pub enum TransactionError {
     #[error("Tried committing existing table version: {0}")]
     VersionAlreadyExists(Version),
 
+    /// A strict initial commit was incorrectly given an existing table snapshot.
+    #[error("A strict initial commit requires an uninitialized table")]
+    StrictInitialCommitWithTableState,
+
     /// Error returned when reading the delta log object failed.
     #[error("Error serializing commit log to json: {json_err}")]
     SerializeLogJson {
@@ -214,6 +219,13 @@ pub enum TransactionError {
     /// Error returned when table features are required but not specified
     #[error("Table features must be specified, please specify: {0:?}")]
     TableFeaturesRequired(TableFeature),
+
+    /// One commit attempted to reconcile the same metadata domain twice.
+    #[error("The transaction includes more than one action for metadata domain {domain}")]
+    ConflictingDomainMetadata {
+        /// Duplicated domain identifier.
+        domain: String,
+    },
 
     /// The transaction failed to commit due to an error in an implementation-specific layer.
     /// Currently used by DynamoDb-backed S3 log store when database operations fail.
@@ -454,14 +466,22 @@ fn assign_commit_info_metadata(
     commit_info.info = app_metadata.clone();
 }
 
+fn has_in_commit_timestamp_feature(protocol: &Protocol) -> bool {
+    protocol
+        .writer_features()
+        .is_some_and(|features| features.contains(&TableFeature::InCommitTimestamp))
+}
+
 /// Populate `commitInfo.inCommitTimestamp` when the table has the `InCommitTimestamp` writer
 /// feature enabled. delta-rs otherwise leaves the field unset, which is invalid for such tables
 /// (readers derive commit timestamps from it).
+///
+/// The commit that creates a table, or adds the feature to it, carries the protocol itself.
 fn maybe_set_in_commit_timestamp(data: &mut CommitData, table_data: Option<&dyn TableReference>) {
-    let has_ict = table_data
-        .and_then(|t| t.protocol().writer_features_set())
-        .map(|features| features.contains(&TableFeature::InCommitTimestamp))
-        .unwrap_or(false);
+    let has_ict = table_data.is_some_and(|table| has_in_commit_timestamp_feature(table.protocol()))
+        || data.actions.iter().any(|action| {
+            matches!(action, Action::Protocol(protocol) if has_in_commit_timestamp_feature(protocol))
+        });
     if !has_ict {
         return;
     }
@@ -591,6 +611,7 @@ pub struct PostCommitHookProperties {
 pub struct CommitProperties {
     pub(crate) app_metadata: HashMap<String, Value>,
     pub(crate) app_transaction: Vec<Transaction>,
+    domain_metadata: Vec<DomainMetadata>,
     max_retries: usize,
     create_checkpoint: bool,
     cleanup_expired_logs: Option<bool>,
@@ -601,6 +622,7 @@ impl Default for CommitProperties {
         Self {
             app_metadata: Default::default(),
             app_transaction: Vec::new(),
+            domain_metadata: Vec::new(),
             max_retries: DEFAULT_RETRIES,
             create_checkpoint: true,
             cleanup_expired_logs: None,
@@ -642,6 +664,17 @@ impl CommitProperties {
         self
     }
 
+    /// Replace the user-controlled domain metadata actions included in the commit.
+    ///
+    /// The target table must advertise the `domainMetadata` writer feature.
+    pub fn with_domain_metadata(
+        mut self,
+        metadata: impl IntoIterator<Item = DomainMetadata>,
+    ) -> Self {
+        self.domain_metadata = metadata.into_iter().collect();
+        self
+    }
+
     /// Specify if it should clean up the logs when the logRetentionDuration interval is met
     pub fn with_cleanup_expired_logs(mut self, cleanup_expired_logs: Option<bool>) -> Self {
         self.cleanup_expired_logs = cleanup_expired_logs;
@@ -659,6 +692,7 @@ impl From<CommitProperties> for CommitBuilder {
                 cleanup_expired_logs: value.cleanup_expired_logs,
             }),
             app_transaction: value.app_transaction,
+            domain_metadata: value.domain_metadata,
             ..Default::default()
         }
     }
@@ -669,6 +703,7 @@ pub struct CommitBuilder {
     actions: Vec<Action>,
     app_metadata: HashMap<String, Value>,
     app_transaction: Vec<Transaction>,
+    domain_metadata: Vec<DomainMetadata>,
     max_retries: usize,
     post_commit_hook: Option<PostCommitHookProperties>,
     read_files: Option<Arc<[Add]>>,
@@ -680,6 +715,7 @@ impl Default for CommitBuilder {
             actions: Vec::new(),
             app_metadata: HashMap::new(),
             app_transaction: Vec::new(),
+            domain_metadata: Vec::new(),
             max_retries: DEFAULT_RETRIES,
             post_commit_hook: None,
             read_files: None,
@@ -728,11 +764,13 @@ impl<'a> CommitBuilder {
     /// `log_store` is the store the commit is written through. Inside an operation this is the
     /// operation-scoped store; a standalone commit writes through the table's store directly.
     pub fn build(
-        self,
+        mut self,
         table_data: Option<&'a dyn TableReference>,
         log_store: LogStoreRef,
         operation: DeltaOperation,
     ) -> PreCommit<'a> {
+        self.actions
+            .extend(self.domain_metadata.drain(..).map(Action::DomainMetadata));
         let mut data = CommitData::new(
             self.actions,
             operation,
@@ -835,6 +873,28 @@ impl PreparedCommit<'_> {
     pub fn commit_or_bytes(&self) -> &CommitOrBytes {
         &self.commit_or_bytes
     }
+
+    /// Commit version zero exactly once, without conflict retry or snapshot loading.
+    ///
+    /// Catalog protocols use this when the catalog must ratify version zero before a readable
+    /// table state exists. A concurrent version zero is returned as `VersionAlreadyExists`; it is
+    /// never reinterpreted as permission to append the create actions at version one.
+    pub(crate) async fn commit_initial_without_retry(self) -> DeltaResult<PostCommit> {
+        if self.table_data.is_some() {
+            return Err(TransactionError::StrictInitialCommitWithTableState.into());
+        }
+        let error = match self.committer.commit(0, self.commit_or_bytes.clone()).await {
+            Ok(CommitResponse::Committed) => return Ok(initial_commit(self.data, self.log_store)),
+            Ok(CommitResponse::Conflict { version }) => {
+                TransactionError::VersionAlreadyExists(version)
+            }
+            Err(error) => error,
+        };
+        if let Err(error) = self.committer.abort(0, self.commit_or_bytes).await {
+            warn!(error = %error, "failed to abort the initial commit attempt");
+        }
+        Err(error.into())
+    }
 }
 
 impl<'a> IntoFuture for PreparedCommit<'a> {
@@ -867,15 +927,7 @@ impl<'a> IntoFuture for PreparedCommit<'a> {
                     debug!("committing initial table version 0");
                     match committer.commit(0, commit_or_bytes.clone()).await {
                         Ok(CommitResponse::Committed) => {
-                            return Ok(PostCommit {
-                                version: 0,
-                                data,
-                                create_checkpoint: false,
-                                cleanup_expired_logs: None,
-                                log_store,
-                                table_data: None,
-                                metrics: CommitMetrics { num_retries: 0 },
-                            });
+                            return Ok(initial_commit(data, log_store));
                         }
                         Ok(CommitResponse::Conflict { .. })
                         | Err(TransactionError::VersionAlreadyExists(_)) => {
@@ -1109,6 +1161,19 @@ impl<'a> IntoFuture for PreparedCommit<'a> {
                 }
             }
         })
+    }
+}
+
+/// Builds the result of the commit that created a table.
+fn initial_commit(data: CommitData, log_store: LogStoreRef) -> PostCommit {
+    PostCommit {
+        version: 0,
+        data,
+        create_checkpoint: false,
+        cleanup_expired_logs: None,
+        log_store,
+        table_data: None,
+        metrics: CommitMetrics { num_retries: 0 },
     }
 }
 
