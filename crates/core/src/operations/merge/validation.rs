@@ -40,7 +40,15 @@ pub(crate) struct MergeValidationExec {
 }
 
 impl MergeValidationExec {
-    pub(super) fn new(
+    pub(crate) fn transport_fields(&self) -> (String, String, Arc<dyn PhysicalExpr>) {
+        (
+            self.file_column.as_ref().clone(),
+            self.row_ordinal_column.as_ref().clone(),
+            self.file_expr.clone(),
+        )
+    }
+
+    pub(crate) fn new(
         input: Arc<dyn ExecutionPlan>,
         file_expr: Arc<dyn PhysicalExpr>,
         file_column: Arc<String>,

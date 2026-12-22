@@ -63,7 +63,7 @@ use crate::{
         DeltaColumn, DeltaSessionExt, SessionFallbackPolicy, SessionResolveContext, create_session,
         expr::fmt_expr_to_sql,
         logical::{LogicalPlanBuilderExt as _, LogicalPlanExt as _, MetricObserver},
-        physical::{MetricObserverExec, find_metric_node, get_metric},
+        physical::{MetricObserverExec, MetricObserverFunction, find_metric_node, get_metric},
         resolve_session_state,
     },
     kernel::{
@@ -250,29 +250,34 @@ impl ExtensionPlanner for UpdateMetricExtensionPlanner {
         _session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
-        if let Some(metric_observer) = node.as_any().downcast_ref::<MetricObserver>()
-            && metric_observer.id.eq(UPDATE_COUNT_ID)
+        if let Some(observer) = node.as_any().downcast_ref::<MetricObserver>()
+            && let Some(update) = metric_observer(&observer.id)
         {
             return Ok(Some(MetricObserverExec::try_new(
-                UPDATE_COUNT_ID.into(),
+                observer.id.clone(),
                 physical_inputs,
-                |batch, metrics| {
-                    let array = batch.column_by_name(UPDATE_PREDICATE_COLNAME).unwrap();
-                    let copied_rows = array.null_count();
-                    let num_updated = array.len() - copied_rows;
-
-                    MetricBuilder::new(metrics)
-                        .global_counter(UPDATE_ROW_COUNT)
-                        .add(num_updated);
-
-                    MetricBuilder::new(metrics)
-                        .global_counter(COPIED_ROW_COUNT)
-                        .add(copied_rows);
-                },
+                update,
             )?));
         }
         Ok(None)
     }
+}
+
+/// The function behind an observer of this operation, for the planner and for decoded plans.
+pub(crate) fn metric_observer(id: &str) -> Option<MetricObserverFunction> {
+    (id == UPDATE_COUNT_ID).then_some(|batch, metrics| {
+        let array = batch.column_by_name(UPDATE_PREDICATE_COLNAME).unwrap();
+        let copied_rows = array.null_count();
+        let num_updated = array.len() - copied_rows;
+
+        MetricBuilder::new(metrics)
+            .global_counter(UPDATE_ROW_COUNT)
+            .add(num_updated);
+
+        MetricBuilder::new(metrics)
+            .global_counter(COPIED_ROW_COUNT)
+            .add(copied_rows);
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -422,7 +427,7 @@ async fn execute(
         snapshot.table_configuration(),
         session,
         physical_plan.clone(),
-        log_store.object_store(),
+        log_store.as_ref(),
         writer_properties.apply_table_defaults(snapshot.table_configuration()),
         None,
         should_cdc,

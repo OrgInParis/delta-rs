@@ -70,7 +70,9 @@ use crate::delta_datafusion::expr::fmt_expr_to_sql;
 use crate::delta_datafusion::logical::{
     LogicalPlanBuilderExt as _, LogicalPlanExt, MetricObserver,
 };
-use crate::delta_datafusion::physical::{MetricObserverExec, find_metric_node, get_metric};
+use crate::delta_datafusion::physical::{
+    MetricObserverExec, MetricObserverFunction, find_metric_node, get_metric,
+};
 use crate::delta_datafusion::{
     Expression, create_session, resolve_session_state, scan_files_where_matches,
     try_materialized_add_actions_partition_mem_table, update_datafusion_session,
@@ -400,21 +402,26 @@ impl ExtensionPlanner for DeleteMetricExtensionPlanner {
         _session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
-        if let Some(metric_observer) = node.as_any().downcast_ref::<MetricObserver>()
-            && (metric_observer.id.eq(SOURCE_COUNT_ID) || metric_observer.id.eq(RESCUED_COUNT_ID))
+        if let Some(observer) = node.as_any().downcast_ref::<MetricObserver>()
+            && let Some(update) = metric_observer(&observer.id)
         {
             return Ok(Some(MetricObserverExec::try_new(
-                metric_observer.id.clone(),
+                observer.id.clone(),
                 physical_inputs,
-                |batch, metrics| {
-                    MetricBuilder::new(metrics)
-                        .global_counter(SOURCE_COUNT_METRIC)
-                        .add(batch.num_rows());
-                },
+                update,
             )?));
         }
         Ok(None)
     }
+}
+
+/// The function behind an observer of this operation, for the planner and for decoded plans.
+pub(crate) fn metric_observer(id: &str) -> Option<MetricObserverFunction> {
+    (id == SOURCE_COUNT_ID || id == RESCUED_COUNT_ID).then_some(|batch, metrics| {
+        MetricBuilder::new(metrics)
+            .global_counter(SOURCE_COUNT_METRIC)
+            .add(batch.num_rows());
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

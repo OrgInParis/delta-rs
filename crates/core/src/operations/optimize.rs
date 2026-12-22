@@ -1045,8 +1045,9 @@ impl MergePlan {
                 let actions = std::mem::take(&mut actions);
                 last_commit = now;
 
-                let mut properties = CommitProperties::default();
-                properties.app_metadata = commit_properties.app_metadata.clone();
+                // With a commit interval, each commit holds the caller's application transactions
+                // and domain metadata.
+                let mut properties = commit_properties.clone();
                 properties
                     .app_metadata
                     .insert("readVersion".to_owned(), self.read_table_version.into());

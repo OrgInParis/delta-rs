@@ -78,7 +78,9 @@ use crate::datafile::DeltaWriterProperties;
 use crate::datafile::writer::ArrowWriterOptions;
 use crate::delta_datafusion::expr::fmt_expr_to_sql;
 use crate::delta_datafusion::logical::MetricObserver;
-use crate::delta_datafusion::physical::{MetricObserverExec, find_metric_node, get_metric};
+use crate::delta_datafusion::physical::{
+    MetricObserverExec, MetricObserverFunction, find_metric_node, get_metric,
+};
 use crate::delta_datafusion::planner::DeltaPlanner;
 use crate::delta_datafusion::utils::coerce_predicate_literals;
 use crate::delta_datafusion::{
@@ -90,8 +92,8 @@ use crate::delta_datafusion::{Expression, into_expr, maybe_into_expr};
 use crate::kernel::schema::cast::{merge_arrow_field, merge_arrow_schema};
 use crate::kernel::transaction::{CommitBuilder, CommitProperties, PROTOCOL};
 use crate::kernel::{
-    Action, ActiveAddOptions, AddStatsPolicy, DataCheck as _, EagerSnapshot, MetadataExt,
-    StructTypeExt, new_metadata, resolve_snapshot,
+    Action, ActiveAddOptions, AddStatsPolicy, DataCheck as _, EagerSnapshot, StructTypeExt,
+    resolve_snapshot,
 };
 use crate::logstore::with_operation;
 use crate::logstore::{LogStore, LogStoreRef};
@@ -106,10 +108,10 @@ use crate::table::state::DeltaTableState;
 use crate::{DeltaResult, DeltaTable, DeltaTableError};
 use delta_kernel::table_features::ColumnMappingMode;
 
-mod barrier;
+pub(crate) mod barrier;
 mod filter;
 mod source_stats;
-mod validation;
+pub(crate) mod validation;
 
 const SOURCE_COLUMN: &str = "__delta_rs_source";
 const TARGET_COLUMN: &str = "__delta_rs_target";
@@ -163,6 +165,8 @@ pub struct MergeBuilder {
     streaming: bool,
     /// Batches in flight between a streaming source and the early filter of the target scan
     streaming_filter_buffer: usize,
+    /// The part of the target that holds every row the merge can touch, if the caller states it
+    target_filter: Option<Expression>,
     /// Enable merge schema evolution
     merge_schema: bool,
     /// Delta object store for handling data files
@@ -170,6 +174,8 @@ pub struct MergeBuilder {
     /// Datafusion session state relevant for executing the input plan
     state: Option<Arc<dyn Session>>,
     session_fallback_policy: SessionFallbackPolicy,
+    /// Planners for the application's own nodes in the source plan
+    extension_planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>>,
     /// How rewritten data files are encoded
     writer_properties: DeltaWriterProperties,
     /// Additional information to add to the commit
@@ -197,6 +203,7 @@ impl MergeBuilder {
             target_alias: None,
             state: None,
             session_fallback_policy: SessionFallbackPolicy::default(),
+            extension_planners: Vec::new(),
             commit_properties: CommitProperties::default(),
             writer_properties: DeltaWriterProperties::default(),
             merge_schema: false,
@@ -206,6 +213,7 @@ impl MergeBuilder {
             safe_cast: false,
             streaming: false,
             streaming_filter_buffer: DEFAULT_STREAMING_FILTER_BUFFER,
+            target_filter: None,
         }
     }
 
@@ -421,6 +429,16 @@ impl MergeBuilder {
         self
     }
 
+    /// Add a planner for the application's own logical nodes in the source plan. The planners
+    /// are asked in the order they were added, and only for nodes that Delta does not plan itself.
+    pub fn with_extension_planner(
+        mut self,
+        planner: Arc<dyn ExtensionPlanner + Send + Sync>,
+    ) -> Self {
+        self.extension_planners.push(planner);
+        self
+    }
+
     /// Additional metadata to be added to commit info
     pub fn with_commit_properties(mut self, commit_properties: CommitProperties) -> Self {
         self.commit_properties = commit_properties;
@@ -465,6 +483,19 @@ impl MergeBuilder {
     /// Test123     ->      null
     pub fn with_safe_cast(mut self, safe_cast: bool) -> Self {
         self.safe_cast = safe_cast;
+        self
+    }
+
+    /// State which part of the target the merge can touch, as a predicate on target columns. The
+    /// merge skips the target files outside it and records it as the predicate of its commit,
+    /// in place of the filter that it would derive from the join predicate and its clauses.
+    ///
+    /// The filter must hold for every target row that a source row can match and for every row
+    /// that a `WHEN NOT MATCHED BY SOURCE` clause can touch, for example because it selects the
+    /// only partition with such rows. A merge does not find rows outside it, so it would insert
+    /// their source rows again.
+    pub fn with_target_filter<E: Into<Expression>>(mut self, filter: E) -> Self {
+        self.target_filter = Some(filter.into());
         self
     }
 
@@ -711,71 +742,14 @@ impl ExtensionPlanner for MergeMetricExtensionPlanner {
             ))));
         }
 
-        if let Some(metric_observer) = node.as_any().downcast_ref::<MetricObserver>() {
-            if metric_observer.id.eq(SOURCE_COUNT_ID) {
-                return Ok(Some(MetricObserverExec::try_new(
-                    SOURCE_COUNT_ID.into(),
-                    physical_inputs,
-                    |batch, metrics| {
-                        MetricBuilder::new(metrics)
-                            .global_counter(SOURCE_COUNT_METRIC)
-                            .add(batch.num_rows());
-                    },
-                )?));
-            }
-
-            if metric_observer.id.eq(TARGET_COUNT_ID) {
-                return Ok(Some(MetricObserverExec::try_new(
-                    TARGET_COUNT_ID.into(),
-                    physical_inputs,
-                    |batch, metrics| {
-                        MetricBuilder::new(metrics)
-                            .global_counter(TARGET_COUNT_METRIC)
-                            .add(batch.num_rows());
-                    },
-                )?));
-            }
-
-            if metric_observer.id.eq(OUTPUT_COUNT_ID) {
-                return Ok(Some(MetricObserverExec::try_new(
-                    OUTPUT_COUNT_ID.into(),
-                    physical_inputs,
-                    |batch, metrics| {
-                        MetricBuilder::new(metrics)
-                            .global_counter(TARGET_INSERTED_METRIC)
-                            .add(
-                                batch
-                                    .column_by_name(TARGET_INSERT_COLUMN)
-                                    .unwrap()
-                                    .null_count(),
-                            );
-                        MetricBuilder::new(metrics)
-                            .global_counter(TARGET_UPDATED_METRIC)
-                            .add(
-                                batch
-                                    .column_by_name(TARGET_UPDATE_COLUMN)
-                                    .unwrap()
-                                    .null_count(),
-                            );
-                        MetricBuilder::new(metrics)
-                            .global_counter(TARGET_DELETED_METRIC)
-                            .add(
-                                batch
-                                    .column_by_name(TARGET_DELETE_COLUMN)
-                                    .unwrap()
-                                    .null_count(),
-                            );
-                        MetricBuilder::new(metrics)
-                            .global_counter(TARGET_COPY_METRIC)
-                            .add(
-                                batch
-                                    .column_by_name(TARGET_COPY_COLUMN)
-                                    .unwrap()
-                                    .null_count(),
-                            );
-                    },
-                )?));
-            }
+        if let Some(observer) = node.as_any().downcast_ref::<MetricObserver>()
+            && let Some(update) = metric_observer(&observer.id)
+        {
+            return Ok(Some(MetricObserverExec::try_new(
+                observer.id.clone(),
+                physical_inputs,
+                update,
+            )?));
         }
 
         if let Some(validation) = node.as_any().downcast_ref::<MergeValidation>() {
@@ -810,6 +784,35 @@ impl ExtensionPlanner for MergeMetricExtensionPlanner {
         }
 
         Ok(None)
+    }
+}
+
+/// The function behind an observer of this operation, for the planner and for decoded plans.
+pub(crate) fn metric_observer(id: &str) -> Option<MetricObserverFunction> {
+    match id {
+        SOURCE_COUNT_ID => Some(|batch, metrics| {
+            MetricBuilder::new(metrics)
+                .global_counter(SOURCE_COUNT_METRIC)
+                .add(batch.num_rows());
+        }),
+        TARGET_COUNT_ID => Some(|batch, metrics| {
+            MetricBuilder::new(metrics)
+                .global_counter(TARGET_COUNT_METRIC)
+                .add(batch.num_rows());
+        }),
+        OUTPUT_COUNT_ID => Some(|batch, metrics| {
+            for (metric, column) in [
+                (TARGET_INSERTED_METRIC, TARGET_INSERT_COLUMN),
+                (TARGET_UPDATED_METRIC, TARGET_UPDATE_COLUMN),
+                (TARGET_DELETED_METRIC, TARGET_DELETE_COLUMN),
+                (TARGET_COPY_METRIC, TARGET_COPY_COLUMN),
+            ] {
+                MetricBuilder::new(metrics)
+                    .global_counter(metric)
+                    .add(batch.column_by_name(column).unwrap().null_count());
+            }
+        }),
+        _ => None,
     }
 }
 
@@ -853,6 +856,7 @@ async fn execute(
     safe_cast: bool,
     streaming: bool,
     streaming_filter_buffer: usize,
+    target_filter: Option<Expression>,
     source_alias: Option<String>,
     target_alias: Option<String>,
     merge_schema: bool,
@@ -880,11 +884,6 @@ async fn execute(
     info!(cdc_enabled = should_cdc, "merge execution details");
 
     let current_metadata = snapshot.metadata();
-    let merge_planner = DeltaPlanner::new();
-
-    let state = SessionStateBuilder::new_from_existing(state)
-        .with_query_planner(merge_planner)
-        .build();
 
     let source_name = match &source_alias {
         Some(alias) => TableReference::bare(alias.to_string()),
@@ -963,6 +962,8 @@ async fn execute(
         .into_iter()
         .collect::<Option<Vec<_>>>();
     let (skip_files, not_match_source_filter) = match not_match_source_predicates {
+        // The caller's filter takes the place of the early filter.
+        _ if target_filter.is_some() => (false, None),
         None => (false, None),
         Some(predicates) => {
             let filter = predicates.into_iter().reduce(Expr::or);
@@ -987,10 +988,18 @@ async fn execute(
             Some(not_match_source_filter) => filter.or(not_match_source_filter.clone()),
             None => filter,
         })
+        .filter(reads_only_target)
+    } else if let Some(filter) = target_filter {
+        let filter = filter.resolve(&state, Arc::clone(target.schema()))?;
+        if !reads_only_target(&filter) {
+            return Err(DeltaTableError::generic(format!(
+                "the target filter of a merge can only read target columns: {filter}"
+            )));
+        }
+        Some(filter)
     } else {
         None
     }
-    .filter(reads_only_target)
     .map(|e| normalize_target_subset_filter(target.schema().clone(), e))
     .transpose()?;
 
@@ -1163,15 +1172,9 @@ async fn execute(
         new_schema = Some(schema.clone());
         let schema_struct: StructType = schema.try_into_kernel()?;
         if &schema_struct != snapshot.schema().as_ref() {
-            let action = Action::Metadata(
-                new_metadata(
-                    &schema_struct,
-                    current_metadata.partition_columns(),
-                    snapshot.metadata().configuration(),
-                )?
-                .with_format_options(snapshot.metadata().format_options())?,
-            );
-            schema_action = Some(action);
+            // The table keeps its identity, its description and its creation time.
+            let metadata = current_metadata.clone().with_schema(schema_struct.into())?;
+            schema_action = Some(Action::Metadata(metadata));
         }
     }
 
@@ -1764,7 +1767,7 @@ async fn execute(
         snapshot.table_configuration(),
         &state,
         write,
-        log_store.object_store(),
+        log_store.as_ref(),
         writer_properties.apply_table_defaults(snapshot.table_configuration()),
         None,
         should_cdc, // if true, write execution plan splits batches in [normal, cdc] data before writing
@@ -2110,6 +2113,12 @@ impl std::future::IntoFuture for MergeBuilder {
                     },
                 )?;
 
+                let state = SessionStateBuilder::new_from_existing(state)
+                    .with_query_planner(DeltaPlanner::with_extension_planners(
+                        this.extension_planners,
+                    ))
+                    .build();
+
                 // Register the parent store: the caller's session outlives this scope, and a
                 // scoped store refuses every call once the scope is closed.
                 update_datafusion_session(&state, this.log_store.as_ref())?;
@@ -2125,6 +2134,7 @@ impl std::future::IntoFuture for MergeBuilder {
                     this.safe_cast,
                     this.streaming,
                     this.streaming_filter_buffer,
+                    this.target_filter,
                     this.source_alias,
                     this.target_alias,
                     this.merge_schema,
@@ -2166,17 +2176,26 @@ mod tests {
     use arrow::record_batch::RecordBatch;
     use arrow_schema::DataType as ArrowDataType;
     use arrow_schema::Field;
+    use async_trait::async_trait;
     use dashmap::DashSet;
     use datafusion::assert_batches_sorted_eq;
+    use datafusion::catalog::Session;
     use datafusion::common::tree_node::TreeNodeRecursion;
-    use datafusion::common::{Column, ScalarValue, TableReference, ToDFSchema};
+    use datafusion::common::{
+        Column, DFSchemaRef, DataFusionError, ScalarValue, TableReference, ToDFSchema,
+    };
     use datafusion::datasource::provider_as_source;
+    use datafusion::error::Result as DataFusionResult;
     use datafusion::logical_expr::Expr;
     use datafusion::logical_expr::col;
     use datafusion::logical_expr::expr::BinaryExpr;
     use datafusion::logical_expr::expr::Placeholder;
     use datafusion::logical_expr::lit;
-    use datafusion::logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder};
+    use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
+    use datafusion::logical_expr::{
+        Extension, LogicalPlan, LogicalPlanBuilder, UserDefinedLogicalNode,
+        UserDefinedLogicalNodeCore,
+    };
     use datafusion::physical_expr::PhysicalExpr;
     use datafusion::physical_expr::expressions::Column as PhysicalColumn;
     use datafusion::physical_plan::ExecutionPlan;
@@ -2184,6 +2203,7 @@ mod tests {
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion::physical_plan::metrics::MetricBuilder;
     use datafusion::physical_plan::{collect, displayable};
+    use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
     use datafusion::prelude::*;
     use delta_kernel::engine::arrow_conversion::TryIntoKernel;
     use delta_kernel::schema::StructType;
@@ -2192,13 +2212,18 @@ mod tests {
     use regex::Regex;
     use rstest::rstest;
     use serde_json::json;
+    use std::cmp::Ordering;
     use std::collections::HashMap;
+    use std::fmt;
     use std::ops::Neg;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
     use url::Url;
 
+    use crate::delta_datafusion::planner::DeltaPlanner;
     use crate::delta_datafusion::{
-        DataFusionMixins, DeltaScanNext, PATH_COLUMN, resolve_file_column_name,
+        DataFusionMixins, DeltaScanNext, PATH_COLUMN, SessionFallbackPolicy,
+        resolve_file_column_name,
     };
 
     use super::barrier::{MergeBarrier, MergeBarrierExec};
@@ -2210,6 +2235,119 @@ mod tests {
         TARGET_ROW_ORDINAL_IN_FILE_COLUMN, TARGET_UPDATE_COLUMN,
         build_duplicate_match_validation_plan, build_merge_barrier_validation_plan,
     };
+
+    const APPLICATION_NODE_NAME: &str = "ApplicationMergeSource";
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct ApplicationNode {
+        input: LogicalPlan,
+    }
+
+    impl fmt::Debug for ApplicationNode {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(APPLICATION_NODE_NAME)
+        }
+    }
+
+    impl PartialOrd for ApplicationNode {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            (self == other).then_some(Ordering::Equal)
+        }
+    }
+
+    impl UserDefinedLogicalNodeCore for ApplicationNode {
+        fn name(&self) -> &str {
+            APPLICATION_NODE_NAME
+        }
+
+        fn inputs(&self) -> Vec<&LogicalPlan> {
+            vec![&self.input]
+        }
+
+        fn schema(&self) -> &DFSchemaRef {
+            self.input.schema()
+        }
+
+        fn expressions(&self) -> Vec<Expr> {
+            Vec::new()
+        }
+
+        fn fmt_for_explain(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            write!(formatter, "{APPLICATION_NODE_NAME}")
+        }
+
+        fn with_exprs_and_inputs(
+            &self,
+            expressions: Vec<Expr>,
+            inputs: Vec<LogicalPlan>,
+        ) -> DataFusionResult<Self> {
+            if !expressions.is_empty() || inputs.len() != 1 {
+                return Err(DataFusionError::Plan(
+                    "the application merge source requires one input and no expressions".to_owned(),
+                ));
+            }
+            Ok(Self {
+                input: inputs.into_iter().next().expect("one input was checked"),
+            })
+        }
+    }
+
+    struct ApplicationExtensionPlanner {
+        planned: Arc<AtomicBool>,
+    }
+
+    struct DelegatingApplicationPlanner {
+        delegated: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ExtensionPlanner for DelegatingApplicationPlanner {
+        async fn plan_extension(
+            &self,
+            _planner: &dyn PhysicalPlanner,
+            node: &dyn UserDefinedLogicalNode,
+            _logical_inputs: &[&LogicalPlan],
+            _physical_inputs: &[Arc<dyn ExecutionPlan>],
+            _session_state: &dyn Session,
+            _planning_ctx: &PhysicalPlanningContext,
+        ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
+            if node.as_any().downcast_ref::<ApplicationNode>().is_none() {
+                return Err(DataFusionError::Plan(format!(
+                    "the delegating application planner received Delta node {}",
+                    node.name()
+                )));
+            }
+            self.delegated.store(true, AtomicOrdering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    #[async_trait]
+    impl ExtensionPlanner for ApplicationExtensionPlanner {
+        async fn plan_extension(
+            &self,
+            _planner: &dyn PhysicalPlanner,
+            node: &dyn UserDefinedLogicalNode,
+            _logical_inputs: &[&LogicalPlan],
+            physical_inputs: &[Arc<dyn ExecutionPlan>],
+            _session_state: &dyn Session,
+            _planning_ctx: &PhysicalPlanningContext,
+        ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
+            if node.as_any().downcast_ref::<ApplicationNode>().is_none() {
+                return Err(DataFusionError::Plan(format!(
+                    "the application planner received Delta node {} before Delta's planner",
+                    node.name()
+                )));
+            }
+            let input = physical_inputs.first().ok_or_else(|| {
+                DataFusionError::Plan(
+                    "the application source marker requires one physical input".to_owned(),
+                )
+            })?;
+            self.planned.store(true, AtomicOrdering::SeqCst);
+            Ok(Some(Arc::clone(input)))
+        }
+    }
 
     pub(crate) async fn setup_table(partitions: Option<Vec<&str>>) -> DeltaTable {
         let table_schema = get_delta_schema();
@@ -4218,6 +4356,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merge_composes_application_and_delta_extension_planners() {
+        let (table, source) = setup().await;
+        let (source_state, source_plan) = source.into_parts();
+        let delegated = Arc::new(AtomicBool::new(false));
+        let planned = Arc::new(AtomicBool::new(false));
+        let source = DataFrame::new(
+            source_state.clone(),
+            LogicalPlan::Extension(Extension {
+                node: Arc::new(ApplicationNode { input: source_plan }),
+            }),
+        );
+
+        let (table, metrics) = table
+            .merge(source, col("target.id").eq(col("source.id")))
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .with_session_state(Arc::new(source_state))
+            .with_session_fallback_policy(SessionFallbackPolicy::RequireSessionState)
+            .with_extension_planner(Arc::new(DelegatingApplicationPlanner {
+                delegated: Arc::clone(&delegated),
+            }))
+            .with_extension_planner(Arc::new(ApplicationExtensionPlanner {
+                planned: Arc::clone(&planned),
+            }))
+            .when_matched_update(|update| {
+                update
+                    .update("value", col("source.value"))
+                    .update("modified", col("source.modified"))
+            })
+            .unwrap()
+            .when_not_matched_by_source_update(|update| {
+                update
+                    .predicate(col("target.value").eq(lit(1)))
+                    .update("value", col("target.value") + lit(1))
+            })
+            .unwrap()
+            .when_not_matched_insert(|insert| {
+                insert
+                    .set("id", col("source.id"))
+                    .set("value", col("source.value"))
+                    .set("modified", col("source.modified"))
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert!(
+            delegated.load(AtomicOrdering::SeqCst),
+            "the first application planner must delegate its foreign node"
+        );
+        assert!(
+            planned.load(AtomicOrdering::SeqCst),
+            "the second application planner must lower its source node"
+        );
+        assert_merge(table, metrics).await;
+    }
+
+    #[tokio::test]
+    async fn a_foreign_node_without_an_application_planner_is_rejected() {
+        let (_table, source) = setup().await;
+        let (source_state, source_plan) = source.into_parts();
+        let plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(ApplicationNode { input: source_plan }),
+        });
+
+        let error = DeltaPlanner::with_extension_planners(Vec::new())
+            .create_physical_plan(&plan, &source_state)
+            .await
+            .expect_err("an unclaimed application node is not executable");
+        let detail = format!("{error}");
+        assert!(
+            detail.contains("No installed planner was able to convert the custom node")
+                && detail.contains(APPLICATION_NODE_NAME),
+            "the rejection must identify the missing extension planner: {detail}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_merge_strict_cast_errors_on_invalid_update_value() {
         let schema = get_arrow_schema(&None);
         let table = setup_table(None).await;
@@ -4867,6 +5083,7 @@ mod tests {
     #[tokio::test]
     async fn test_merge_schema_evolution_simple_update() {
         let (table, _) = setup().await;
+        let original_metadata = table.snapshot().unwrap().metadata().clone();
 
         let schema = Arc::new(ArrowSchema::new(vec![
             Field::new("id", ArrowDataType::Utf8, true),
@@ -4907,6 +5124,16 @@ mod tests {
             .unwrap();
 
         let last_commit = table.last_commit().await.unwrap();
+        let metadata = table.snapshot().unwrap().metadata();
+        assert_eq!(metadata.id(), original_metadata.id());
+        assert_eq!(metadata.name(), original_metadata.name());
+        assert_eq!(metadata.description(), original_metadata.description());
+        assert_eq!(metadata.created_time(), original_metadata.created_time());
+        assert_eq!(
+            metadata.partition_columns(),
+            original_metadata.partition_columns()
+        );
+        assert_eq!(metadata.configuration(), original_metadata.configuration());
         let parameters = last_commit.operation_parameters.clone().unwrap();
         assert_eq!(parameters["mergePredicate"], json!("target.id = source.id"));
         let expected = vec![

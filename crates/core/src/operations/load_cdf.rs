@@ -12,6 +12,7 @@
 
 use crate::DeltaTableError;
 use crate::datafile::ReaderProperties;
+use crate::delta_datafusion::cdf::physical::CdfScanExec;
 use crate::delta_datafusion::{
     DataFusionMixins, DeltaSessionExt, extract_partition_only_predicate,
 };
@@ -36,6 +37,7 @@ use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::{PhysicalExpr, expressions};
 use datafusion::physical_expr_common::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion_datasource::PartitionedFile;
@@ -517,12 +519,24 @@ impl CdfLoadBuilder {
         &self,
         source: ParquetSource,
         groups: ScalarPartitionMap,
-    ) -> Arc<DataSourceExec> {
-        DataSourceExec::from_data_source(
+    ) -> Arc<dyn ExecutionPlan> {
+        let is_empty = groups.is_empty();
+        let scan = DataSourceExec::from_data_source(
             FileScanConfigBuilder::new(self.log_store.object_store_url(), Arc::new(source))
                 .with_file_groups(groups.into_values().map(FileGroup::from).collect())
                 .build(),
-        )
+        );
+        if is_empty {
+            // CDF unions can have no files for one change category. Preserve
+            // the native empty relation, whose single partition satisfies
+            // downstream sort requirements; a zero-partition leaf does not.
+            return Arc::new(EmptyExec::new(scan.schema()));
+        }
+        Arc::new(CdfScanExec::new(
+            scan,
+            self.log_store.root_url().clone(),
+            self.log_store.object_store_url(),
+        ))
     }
 
     async fn create_file_groups<F: FileAction>(
@@ -766,6 +780,66 @@ pub(crate) mod tests {
     use crate::{DeltaTable, TableProperty};
     use std::path::Path;
     use url::Url;
+
+    #[tokio::test]
+    async fn cdf_decodes_uri_paths_once_for_add_remove_and_change_files() -> TestResult {
+        use datafusion::prelude::{col, lit};
+        let declared = TestSchemas::simple();
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns(declared.fields().cloned())
+            .with_partition_columns(["id"])
+            .with_configuration_property(TableProperty::EnableChangeDataFeed, Some("true"))
+            .await?;
+        let schema: Arc<Schema> = Arc::new(declared.try_into_arrow()?);
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![
+                    "@edits",
+                    "space value",
+                    "literal%2F",
+                    "slash/value",
+                ])),
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec!["old"; 4])),
+            ],
+        )?;
+        let table = table.write([batch]).await?;
+        let (table, _) = table
+            .update()
+            .with_predicate(col("id").eq(lit("@edits")))
+            .with_update("modified", lit("new"))
+            .await?;
+        let (table, _) = table
+            .delete()
+            .with_predicate(col("id").eq(lit("literal%2F")))
+            .await?;
+        let context = SessionContext::new();
+        let provider = DeltaCdfTableProvider::try_new(table.scan_cdf().with_starting_version(1))?;
+        let batches = context
+            .read_table(Arc::new(provider))?
+            .select_columns(&["id", "modified", "_change_type"])?
+            .collect()
+            .await?;
+        assert_batches_sorted_eq!(
+            [
+                "+-------------+----------+------------------+",
+                "| id          | modified | _change_type     |",
+                "+-------------+----------+------------------+",
+                "| @edits      | new      | update_postimage |",
+                "| @edits      | old      | insert           |",
+                "| @edits      | old      | update_preimage  |",
+                "| literal%2F  | old      | delete           |",
+                "| literal%2F  | old      | insert           |",
+                "| slash/value | old      | insert           |",
+                "| space value | old      | insert           |",
+                "+-------------+----------+------------------+",
+            ],
+            &batches
+        );
+        Ok(())
+    }
 
     /// Regression test for partition pruning in `load_cdf`.
     ///
