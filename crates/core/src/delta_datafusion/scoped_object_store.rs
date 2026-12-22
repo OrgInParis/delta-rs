@@ -12,10 +12,6 @@ use datafusion::execution::object_store::{
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use object_store::path::Path;
-use object_store::registry::{
-    DefaultObjectStoreRegistry as PathObjectStoreRegistry,
-    ObjectStoreRegistry as PathObjectStoreRegistryExt,
-};
 use object_store::{
     CopyOptions, Error as ObjectStoreError, GetOptions, GetResult, ListResult, MultipartUpload,
     ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
@@ -24,10 +20,10 @@ use object_store::{
 use thiserror::Error;
 use url::Url;
 
-/// The base of the URLs that lead to a table's store inside this module.
-const ROUTING_ORIGIN: &str = "delta-scoped://registry/";
+/// A URL that has a store in every [`ScopedObjectStoreRegistry`] and in no other registry.
+const MARKER_URL: &str = "delta-scoped://registry/";
 const MAXIMUM_CONCURRENT_DELETES: usize = 10;
-const ROUTING_STORE_NAME: &str = "DeltaScopedObjectStore";
+const SCOPED_STORE_NAME: &str = "DeltaScopedObjectStore";
 
 #[derive(Debug, Error)]
 enum ScopedObjectStoreError {
@@ -35,8 +31,6 @@ enum ScopedObjectStoreError {
     Unregistered {
         operation: &'static str,
         path: String,
-        #[source]
-        source: ObjectStoreError,
     },
     #[error(
         "Object-store {operation} cannot cross table credential scopes from {source_path} to {destination_path}."
@@ -46,17 +40,14 @@ enum ScopedObjectStoreError {
         source_path: String,
         destination_path: String,
     },
-    #[error("The object path for {operation} could not be represented as a routing URL: {path}.")]
-    InvalidRoutingPath {
-        operation: &'static str,
-        path: String,
-    },
 }
 
-fn object_store_error(error: ScopedObjectStoreError) -> ObjectStoreError {
-    ObjectStoreError::Generic {
-        store: ROUTING_STORE_NAME,
-        source: Box::new(error),
+impl From<ScopedObjectStoreError> for ObjectStoreError {
+    fn from(error: ScopedObjectStoreError) -> Self {
+        Self::Generic {
+            store: SCOPED_STORE_NAME,
+            source: Box::new(error),
+        }
     }
 }
 
@@ -68,78 +59,41 @@ fn origin_key(url: &Url) -> String {
     )
 }
 
-struct ResolvedTableScope {
-    store: Arc<dyn ObjectStore>,
+/// A registered table path and its store.
+struct TableScope {
     prefix: Path,
+    store: Arc<dyn ObjectStore>,
 }
 
+/// The stores of the tables of one origin, by the path of the table.
 #[derive(Debug, Clone)]
 struct TableScopedObjectStore {
     origin: String,
-    stores: Arc<PathObjectStoreRegistry>,
-    routing_origin: Url,
+    stores: Arc<DashMap<Path, Arc<dyn ObjectStore>>>,
 }
 
 impl TableScopedObjectStore {
     fn new(origin: String) -> Self {
         Self {
             origin,
-            stores: Arc::new(PathObjectStoreRegistry::new()),
-            routing_origin: Url::parse(ROUTING_ORIGIN)
-                .expect("The table-scoped object-store routing origin must be a valid URL."),
+            stores: Arc::default(),
         }
     }
 
-    fn routing_url(&self, operation: &'static str, path: &Path) -> ObjectStoreResult<Url> {
-        let mut url = self.routing_origin.clone();
-        let mut segments = url.path_segments_mut().map_err(|()| {
-            object_store_error(ScopedObjectStoreError::InvalidRoutingPath {
-                operation,
-                path: path.to_string(),
+    /// The longest registered path that is `location` or lies above it.
+    fn resolve(&self, operation: &'static str, location: &Path) -> ObjectStoreResult<TableScope> {
+        std::iter::successors(Some(location.clone()), Path::parent)
+            .find_map(|prefix| {
+                let store = Arc::clone(self.stores.get(&prefix)?.value());
+                Some(TableScope { prefix, store })
             })
-        })?;
-        segments.clear();
-        for part in path.parts() {
-            segments.push(part.as_ref());
-        }
-        drop(segments);
-        Ok(url)
-    }
-
-    fn register(&self, url: &Url, store: Arc<dyn ObjectStore>) -> Option<Arc<dyn ObjectStore>> {
-        let Ok(prefix) = Path::from_url_path(url.path()) else {
-            return None;
-        };
-        let Ok(routing_url) = self.routing_url("register", &prefix) else {
-            return None;
-        };
-        self.stores.register(routing_url, store)
-    }
-
-    fn resolve(
-        &self,
-        operation: &'static str,
-        location: &Path,
-    ) -> ObjectStoreResult<ResolvedTableScope> {
-        let routing_url = self.routing_url(operation, location)?;
-        let (store, suffix) = self.stores.resolve(&routing_url).map_err(|source| {
-            object_store_error(ScopedObjectStoreError::Unregistered {
-                operation,
-                path: location.to_string(),
-                source,
-            })
-        })?;
-        let prefix_depth = location
-            .parts_count()
-            .checked_sub(suffix.parts_count())
             .ok_or_else(|| {
-                object_store_error(ScopedObjectStoreError::InvalidRoutingPath {
+                ScopedObjectStoreError::Unregistered {
                     operation,
                     path: location.to_string(),
-                })
-            })?;
-        let prefix = location.parts().take(prefix_depth).collect();
-        Ok(ResolvedTableScope { store, prefix })
+                }
+                .into()
+            })
     }
 
     fn resolve_pair(
@@ -151,11 +105,12 @@ impl TableScopedObjectStore {
         let source = self.resolve(operation, source_path)?;
         let destination = self.resolve(operation, destination_path)?;
         if source.prefix != destination.prefix {
-            return Err(object_store_error(ScopedObjectStoreError::CrossScope {
+            return Err(ScopedObjectStoreError::CrossScope {
                 operation,
                 source_path: source_path.to_string(),
                 destination_path: destination_path.to_string(),
-            }));
+            }
+            .into());
         }
         Ok(source.store)
     }
@@ -207,13 +162,13 @@ impl ObjectStore for TableScopedObjectStore {
         &self,
         locations: BoxStream<'static, ObjectStoreResult<Path>>,
     ) -> BoxStream<'static, ObjectStoreResult<Path>> {
-        let router = self.clone();
+        let stores = self.clone();
         locations
             .map(move |location| {
-                let router = router.clone();
+                let stores = stores.clone();
                 async move {
                     let location = location?;
-                    let scope = router.resolve("delete", &location)?;
+                    let scope = stores.resolve("delete", &location)?;
                     scope.store.delete(&location).await?;
                     Ok(location)
                 }
@@ -223,18 +178,25 @@ impl ObjectStore for TableScopedObjectStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
-        let root = Path::ROOT;
-        let routing_path = prefix.unwrap_or(&root);
-        match self.resolve("list", routing_path) {
+        match self.resolve("list", prefix.unwrap_or(&Path::ROOT)) {
             Ok(scope) => scope.store.list(prefix),
-            Err(error) => stream::once(async move { Err(error) }).boxed(),
+            Err(error) => stream::iter([Err(error)]).boxed(),
+        }
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        match self.resolve("list_with_offset", prefix.unwrap_or(&Path::ROOT)) {
+            Ok(scope) => scope.store.list_with_offset(prefix, offset),
+            Err(error) => stream::iter([Err(error)]).boxed(),
         }
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> ObjectStoreResult<ListResult> {
-        let root = Path::ROOT;
-        let routing_path = prefix.unwrap_or(&root);
-        let scope = self.resolve("list_with_delimiter", routing_path)?;
+        let scope = self.resolve("list_with_delimiter", prefix.unwrap_or(&Path::ROOT))?;
         scope.store.list_with_delimiter(prefix).await
     }
 
@@ -269,9 +231,9 @@ pub(super) struct ScopedObjectStoreRegistry {
 /// Whether `registry` is a [`ScopedObjectStoreRegistry`] or a wrapper around one.
 ///
 /// A runtime shows its registry only as a trait object. So this asks for the store of
-/// [`ROUTING_ORIGIN`], which no other registry has.
+/// [`MARKER_URL`], which no other registry has.
 pub(super) fn keeps_table_stores(registry: &dyn ObjectStoreRegistry) -> bool {
-    Url::parse(ROUTING_ORIGIN).is_ok_and(|url| registry.get_store(&url).is_ok())
+    Url::parse(MARKER_URL).is_ok_and(|url| registry.get_store(&url).is_ok())
 }
 
 impl ObjectStoreRegistry for ScopedObjectStoreRegistry {
@@ -280,23 +242,21 @@ impl ObjectStoreRegistry for ScopedObjectStoreRegistry {
         url: &Url,
         store: Arc<dyn ObjectStore>,
     ) -> Option<Arc<dyn ObjectStore>> {
+        let prefix = Path::from_url_path(url.path()).ok()?;
         let origin = origin_key(url);
-        let router: Arc<TableScopedObjectStore> = {
-            let entry = self
-                .stores
-                .entry(origin.clone())
-                .or_insert_with(|| Arc::new(TableScopedObjectStore::new(origin)));
-            Arc::clone(entry.value())
-        };
-        router.register(url, store)
+        self.stores
+            .entry(origin.clone())
+            .or_insert_with(|| Arc::new(TableScopedObjectStore::new(origin)))
+            .stores
+            .insert(prefix, store)
     }
 
     fn get_store(&self, url: &Url) -> DataFusionResult<Arc<dyn ObjectStore>> {
         let origin = origin_key(url);
-        if let Some(router) = self.stores.get(&origin) {
-            return Ok(Arc::clone(router.value()) as Arc<dyn ObjectStore>);
+        if let Some(stores) = self.stores.get(&origin) {
+            return Ok(Arc::clone(stores.value()) as Arc<dyn ObjectStore>);
         }
-        if url.as_str() == ROUTING_ORIGIN {
+        if url.as_str() == MARKER_URL {
             return Ok(Arc::new(TableScopedObjectStore::new(origin)));
         }
         self.fallback.get_store(url)
@@ -307,86 +267,336 @@ impl ObjectStoreRegistry for ScopedObjectStoreRegistry {
 mod tests {
     use super::*;
 
-    use datafusion::execution::object_store::ObjectStoreUrl;
+    use futures::TryStreamExt;
     use object_store::memory::InMemory;
+    use tokio::sync::mpsc::unbounded_channel;
 
-    const FIRST_OBJECT: &[u8] = b"first-table";
-    const SECOND_OBJECT: &[u8] = b"second-table";
+    use crate::test_utils::object_store::{
+        RecordedObjectStoreOperation as Recorded, RecordedPathKind, RecordingObjectStore,
+        drain_recorded_object_store_operations,
+    };
 
-    #[tokio::test]
-    async fn routes_same_origin_objects_to_their_registered_table_stores() {
+    fn url(url: &str) -> Url {
+        Url::parse(url).unwrap()
+    }
+
+    fn memory() -> Arc<dyn ObjectStore> {
+        Arc::new(InMemory::new())
+    }
+
+    /// The store of the bucket in which each URL has its own store.
+    fn bucket<const N: usize>(tables: [(&str, &Arc<dyn ObjectStore>); N]) -> Arc<dyn ObjectStore> {
         let registry = ScopedObjectStoreRegistry::default();
-        let first_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let second_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let first_path = Path::from("tenant/table-one/data.parquet");
-        let second_path = Path::from("tenant/table-two/data.parquet");
-        first_store
-            .put(&first_path, Bytes::from_static(FIRST_OBJECT).into())
-            .await
-            .unwrap();
-        second_store
-            .put(&second_path, Bytes::from_static(SECOND_OBJECT).into())
-            .await
-            .unwrap();
+        for (table, store) in tables {
+            assert!(
+                registry
+                    .register_store(&url(table), Arc::clone(store))
+                    .is_none()
+            );
+        }
+        registry.get_store(&url("s3://bucket")).unwrap()
+    }
 
-        registry.register_store(
-            &Url::parse("s3://bucket/tenant/table-one").unwrap(),
-            first_store,
-        );
-        registry.register_store(
-            &Url::parse("s3://bucket/tenant/table-two").unwrap(),
-            second_store,
-        );
+    async fn read(store: &dyn ObjectStore, path: &str) -> Option<Bytes> {
+        match store.get(&Path::from(path)).await {
+            Ok(object) => Some(object.bytes().await.unwrap()),
+            Err(ObjectStoreError::NotFound { .. }) => None,
+            Err(error) => panic!("{error}"),
+        }
+    }
 
-        let origin = ObjectStoreUrl::parse("s3://bucket").unwrap();
-        let routed = registry.get_store(origin.as_ref()).unwrap();
-        let first = routed
-            .get(&first_path)
+    async fn locations(
+        objects: BoxStream<'static, ObjectStoreResult<ObjectMeta>>,
+    ) -> ObjectStoreResult<Vec<String>> {
+        objects
+            .map_ok(|object| object.location.to_string())
+            .try_collect()
             .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        let second = routed
-            .get(&second_path)
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-
-        assert_eq!(first.as_ref(), FIRST_OBJECT);
-        assert_eq!(second.as_ref(), SECOND_OBJECT);
     }
 
     #[tokio::test]
-    async fn rejects_unregistered_and_cross_scope_paths() {
+    async fn every_operation_reaches_the_store_of_the_table() {
+        let (table, other) = (memory(), memory());
+        let (sender, mut operations) = unbounded_channel();
+        let recording: Arc<dyn ObjectStore> = Arc::new(RecordingObjectStore::with_operations(
+            Arc::clone(&table),
+            sender,
+        ));
+        let bucket = bucket([
+            ("s3://bucket/tenant/one", &recording),
+            ("s3://bucket/tenant/two", &other),
+        ]);
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| Path::from("tenant/one").join(name));
+
+        bucket.put(&a, "first".into()).await.unwrap();
+        assert_eq!(
+            read(table.as_ref(), a.as_ref()).await.unwrap(),
+            "first".as_bytes()
+        );
+        let mut upload = bucket.put_multipart(&b).await.unwrap();
+        upload.put_part("second".into()).await.unwrap();
+        upload.complete().await.unwrap();
+        assert_eq!(
+            read(table.as_ref(), b.as_ref()).await.unwrap(),
+            "second".as_bytes()
+        );
+        bucket.copy(&b, &c).await.unwrap();
+        bucket.rename(&a, &d).await.unwrap();
+
+        assert_eq!(
+            read(bucket.as_ref(), d.as_ref()).await.unwrap(),
+            "first".as_bytes()
+        );
+        assert_eq!(read(bucket.as_ref(), a.as_ref()).await, None);
+        drain_recorded_object_store_operations(&mut operations).await;
+        let ranges = [0..2, 4..6];
+        assert_eq!(
+            bucket.get_ranges(&c, &ranges).await.unwrap(),
+            ["se".as_bytes(), "nd".as_bytes()]
+        );
+        let prefix = Path::from("tenant/one");
+        assert_eq!(
+            locations(bucket.list(Some(&prefix))).await.unwrap(),
+            ["tenant/one/b", "tenant/one/c", "tenant/one/d"]
+        );
+        assert_eq!(
+            locations(bucket.list_with_offset(Some(&prefix), &b))
+                .await
+                .unwrap(),
+            ["tenant/one/c", "tenant/one/d"]
+        );
+        // The store itself starts the listing after the offset and reads both ranges in one call.
+        assert_eq!(
+            drain_recorded_object_store_operations(&mut operations).await,
+            [
+                Recorded::GetRanges(RecordedPathKind::Other, ranges.to_vec()),
+                Recorded::List(RecordedPathKind::Other),
+                Recorded::ListWithOffset(RecordedPathKind::Other),
+            ]
+        );
+        let listed = bucket.list_with_delimiter(Some(&prefix)).await.unwrap();
+        assert_eq!(listed.objects.len(), 3);
+        assert_eq!(listed.common_prefixes, []);
+
+        bucket.delete(&b).await.unwrap();
+        assert_eq!(
+            locations(table.list(None)).await.unwrap(),
+            ["tenant/one/c", "tenant/one/d"]
+        );
+        assert_eq!(
+            locations(other.list(None)).await.unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_path_belongs_to_the_nearest_table_above_it() {
+        let [root, outer, inner] = [memory(), memory(), memory()];
+        let bucket = bucket([
+            ("s3://bucket", &root),
+            ("s3://bucket/a%20b/table", &outer),
+            ("s3://bucket/a%20b/table/nested/", &inner),
+        ]);
+
+        for (path, store) in [
+            ("file", &root),
+            ("a b/file", &root),
+            ("a b/table-two/file", &root),
+            ("a b/table", &outer),
+            ("a b/table/file", &outer),
+            ("a b/table/nested-two/file", &outer),
+            ("a b/table/nested/file", &inner),
+            ("a b/table/nested/deeper/file", &inner),
+        ] {
+            bucket.put(&Path::from(path), path.into()).await.unwrap();
+            assert_eq!(
+                read(store.as_ref(), path).await.unwrap(),
+                path.as_bytes(),
+                "{path}"
+            );
+        }
+        assert_eq!(locations(root.list(None)).await.unwrap().len(), 3);
+        assert_eq!(locations(outer.list(None)).await.unwrap().len(), 3);
+        assert_eq!(locations(inner.list(None)).await.unwrap().len(), 2);
+    }
+
+    fn scope_error(error: ObjectStoreError) -> ScopedObjectStoreError {
+        let ObjectStoreError::Generic { store, source } = error else {
+            panic!("{error} is not an error of the scoped store");
+        };
+        assert_eq!(store, SCOPED_STORE_NAME);
+        *source.downcast().unwrap()
+    }
+
+    #[tokio::test]
+    async fn every_operation_refuses_a_path_without_a_store() {
+        let bucket = bucket([("s3://bucket/tenant/one", &memory())]);
+        let path = Path::from("tenant/two/file");
+        let own = Path::from("tenant/one/file");
+        let above = Path::from("tenant");
+
+        let refusals = [
+            (
+                "put",
+                &path,
+                bucket.put(&path, "".into()).await.unwrap_err(),
+            ),
+            (
+                "put_multipart",
+                &path,
+                bucket.put_multipart(&path).await.unwrap_err(),
+            ),
+            ("get", &path, bucket.get(&path).await.unwrap_err()),
+            (
+                "get_ranges",
+                &path,
+                bucket
+                    .get_ranges(&path, std::slice::from_ref(&(0..1)))
+                    .await
+                    .unwrap_err(),
+            ),
+            ("delete", &path, bucket.delete(&path).await.unwrap_err()),
+            (
+                "list",
+                &above,
+                locations(bucket.list(Some(&above))).await.unwrap_err(),
+            ),
+            (
+                "list",
+                &Path::ROOT,
+                locations(bucket.list(None)).await.unwrap_err(),
+            ),
+            (
+                "list_with_offset",
+                &above,
+                locations(bucket.list_with_offset(Some(&above), &own))
+                    .await
+                    .unwrap_err(),
+            ),
+            (
+                "list_with_delimiter",
+                &Path::ROOT,
+                bucket.list_with_delimiter(None).await.unwrap_err(),
+            ),
+            ("copy", &path, bucket.copy(&path, &own).await.unwrap_err()),
+            ("copy", &path, bucket.copy(&own, &path).await.unwrap_err()),
+            (
+                "rename",
+                &path,
+                bucket.rename(&own, &path).await.unwrap_err(),
+            ),
+        ];
+
+        for (expected_operation, expected_path, error) in refusals {
+            let ScopedObjectStoreError::Unregistered { operation, path } = scope_error(error)
+            else {
+                panic!("{expected_operation} is refused for another reason");
+            };
+            assert_eq!(operation, expected_operation);
+            assert_eq!(path, expected_path.as_ref());
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_and_rename_stay_in_one_table() {
+        let bucket = bucket([
+            ("s3://bucket/one", &memory()),
+            ("s3://bucket/two", &memory()),
+        ]);
+        let (from, to) = (Path::from("one/file"), Path::from("two/file"));
+        bucket.put(&from, "row".into()).await.unwrap();
+
+        for (expected, error) in [
+            ("copy", bucket.copy(&from, &to).await.unwrap_err()),
+            ("rename", bucket.rename(&from, &to).await.unwrap_err()),
+        ] {
+            let ScopedObjectStoreError::CrossScope {
+                operation,
+                source_path,
+                destination_path,
+            } = scope_error(error)
+            else {
+                panic!("{expected} is refused for another reason");
+            };
+            assert_eq!(operation, expected);
+            assert_eq!(source_path, "one/file");
+            assert_eq!(destination_path, "two/file");
+        }
+        assert_eq!(
+            read(bucket.as_ref(), "one/file").await.unwrap(),
+            "row".as_bytes()
+        );
+        assert_eq!(read(bucket.as_ref(), "two/file").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_delete_continues_after_a_path_without_a_store() {
+        let table = memory();
+        let bucket = bucket([("s3://bucket/one", &table)]);
+        for path in ["one/a", "one/b", "one/c"] {
+            bucket.put(&Path::from(path), "".into()).await.unwrap();
+        }
+
+        let paths = ["one/a", "two/a", "one/c"].map(|path| Ok(Path::from(path)));
+        let results: Vec<_> = bucket
+            .delete_stream(stream::iter(paths).boxed())
+            .map(|result| result.map(|path| path.to_string()).map_err(scope_error))
+            .collect()
+            .await;
+
+        let [Ok(first), Err(refused), Ok(last)] = results.as_slice() else {
+            panic!("{results:?}");
+        };
+        assert_eq!([first, last], ["one/a", "one/c"]);
+        assert!(
+            matches!(refused, ScopedObjectStoreError::Unregistered { path, .. } if path == "two/a")
+        );
+        assert_eq!(locations(table.list(None)).await.unwrap(), ["one/b"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_store_replaces_only_the_store_of_its_path() {
         let registry = ScopedObjectStoreRegistry::default();
-        let first_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let second_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        registry.register_store(
-            &Url::parse("s3://bucket/tenant/table-one").unwrap(),
-            first_store,
-        );
-        registry.register_store(
-            &Url::parse("s3://bucket/tenant/table-two").unwrap(),
-            second_store,
-        );
+        let [first, second, other] = [memory(), memory(), memory()];
+        let table = url("s3://bucket/one");
+        registry.register_store(&table, Arc::clone(&first));
+        registry.register_store(&url("s3://bucket/two"), Arc::clone(&other));
+        let bucket = registry.get_store(&table).unwrap();
 
-        let origin = ObjectStoreUrl::parse("s3://bucket").unwrap();
-        let routed = registry.get_store(origin.as_ref()).unwrap();
-        let unregistered = routed
-            .get(&Path::from("tenant/unregistered/data.parquet"))
-            .await;
-        let cross_scope = routed
-            .copy(
-                &Path::from("tenant/table-one/data.parquet"),
-                &Path::from("tenant/table-two/data.parquet"),
-            )
-            .await;
+        let replaced = registry.register_store(&table, Arc::clone(&second));
 
-        assert!(unregistered.is_err());
-        assert!(cross_scope.is_err());
+        assert!(Arc::ptr_eq(&replaced.unwrap(), &first));
+        for path in ["one/file", "two/file"] {
+            bucket.put(&Path::from(path), "".into()).await.unwrap();
+        }
+        assert_eq!(
+            locations(first.list(None)).await.unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(locations(second.list(None)).await.unwrap(), ["one/file"]);
+        assert_eq!(locations(other.list(None)).await.unwrap(), ["two/file"]);
+    }
+
+    #[test]
+    fn each_origin_has_its_own_store() {
+        let registry = ScopedObjectStoreRegistry::default();
+        for table in ["s3://bucket/table", "s3://bucket:9000/table"] {
+            registry.register_store(&url(table), memory());
+        }
+
+        let names = ["s3://bucket/x", "s3://bucket:9000/"]
+            .map(|origin| registry.get_store(&url(origin)).unwrap().to_string());
+        assert_eq!(
+            names,
+            [
+                "TableScopedObjectStore(s3://bucket)",
+                "TableScopedObjectStore(s3://bucket:9000)"
+            ]
+        );
+        assert!(registry.get_store(&url("s3://other/table")).is_err());
+        assert!(registry.get_store(&url("gs://bucket/table")).is_err());
+        // DataFusion's registry gives the local file system.
+        assert!(registry.get_store(&url("file:///table")).is_ok());
     }
 
     /// A registry of an application, which passes everything on.
