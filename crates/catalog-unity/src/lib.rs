@@ -15,7 +15,7 @@ use deltalake_core::logstore::{
 use futures::TryFutureExt as _;
 use reqwest::header::{AUTHORIZATION, HeaderValue, InvalidHeaderValue};
 use reqwest::{StatusCode, Url};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::future::Future;
 use std::str::FromStr;
@@ -28,9 +28,9 @@ use crate::credential::{
     WorkspaceOAuthProvider,
 };
 use crate::models::{
-    ErrorResponse, GetSchemaResponse, GetTableResponse, ListCatalogsResponse, ListSchemasResponse,
-    ListTableSummariesResponse, Table, TableSummary, TableTempCredentialsResponse, TableType,
-    TemporaryTableCredentialsRequest, TokenErrorResponse,
+    CreateSchemaRequest, CreateSchemaResponse, ErrorResponse, GetSchemaResponse, GetTableResponse,
+    ListCatalogsResponse, ListSchemasResponse, ListTableSummariesResponse, Table, TableSummary,
+    TableTempCredentialsResponse, TableType, TemporaryTableCredentialsRequest, TokenErrorResponse,
 };
 use crate::sorted_listing::SortedListingStore;
 
@@ -53,13 +53,18 @@ use unity_catalog_delta_rest_client::{
 pub mod catalog_managed;
 pub mod client;
 pub mod credential;
+pub mod delta;
 
 const STORE_NAME: &str = "UnityCatalogObjectStore";
 #[cfg(feature = "datafusion")]
 pub mod datafusion;
+mod managed;
 pub mod models;
 pub mod prelude;
 mod sorted_listing;
+pub mod storage_routes;
+
+pub use managed::{CatalogManagedError, ManagedDeltaTableCreate};
 
 /// Possible errors from the unity-catalog/tables API call
 #[derive(thiserror::Error, Debug)]
@@ -78,6 +83,73 @@ pub enum UnityCatalogError {
         /// The underlying reqwest_middleware::Error
         #[from]
         source: reqwest_middleware::Error,
+    },
+
+    /// A Delta Catalog API endpoint returned a structured non-success response.
+    #[error("Delta Catalog API returned HTTP {status} ({error_type}): {message}")]
+    DeltaApi {
+        /// HTTP response status.
+        status: u16,
+        /// Stable Delta Catalog error type.
+        error_type: String,
+        /// Server-provided diagnostic.
+        message: String,
+    },
+
+    /// A successful Delta Catalog response did not match the declared wire contract.
+    #[error("Delta Catalog API returned an invalid {response} response: {source}")]
+    InvalidDeltaResponse {
+        /// Response contract being decoded.
+        response: &'static str,
+        /// JSON decoding error.
+        #[source]
+        source: serde_json::Error,
+    },
+
+    /// The catalog and client did not negotiate the required Delta Catalog protocol.
+    #[error("Delta Catalog negotiated protocol {actual}; expected {expected}")]
+    UnsupportedDeltaProtocol {
+        /// Protocol implemented by this client.
+        expected: &'static str,
+        /// Protocol selected by the server.
+        actual: String,
+    },
+
+    /// The negotiated Delta Catalog configuration omitted a required operation.
+    #[error("Delta Catalog does not advertise required endpoint {endpoint}")]
+    MissingDeltaEndpoint {
+        /// Endpoint signature required by the requested operation.
+        endpoint: &'static str,
+    },
+
+    /// A catalog table reference did not satisfy the three-part `uc://` contract.
+    #[error("Invalid Delta Catalog table reference: {table_uri}")]
+    InvalidDeltaTableReference {
+        /// Rejected table URI.
+        table_uri: String,
+    },
+
+    /// A vended storage credential did not satisfy the requested scope or provider contract.
+    #[error("Delta Catalog returned unusable storage credentials: {reason}")]
+    InvalidDeltaCredential {
+        /// Stable reason code.
+        reason: &'static str,
+    },
+
+    /// The configured catalog access intent was absent or invalid.
+    #[error("Delta Catalog access intent must be READ or READ_WRITE, got {actual}")]
+    InvalidDeltaAccessIntent {
+        /// Rejected value, or `missing` when the option was absent.
+        actual: String,
+    },
+
+    /// A paginated Unity Catalog endpoint repeated a continuation token.
+    #[error("Unity Catalog pagination for {endpoint} repeated token {page_token}")]
+    PaginationCycle {
+        /// Endpoint whose continuation contract was violated.
+        endpoint: &'static str,
+        /// Repeated opaque continuation token.
+        page_token: String,
     },
 
     /// Request returned error response
@@ -747,18 +819,57 @@ impl UnityCatalog {
     /// There is no guarantee of a specific ordering of the elements in the array.
     #[instrument(skip(self))]
     pub async fn list_catalogs(&self) -> Result<ListCatalogsResponse, UnityCatalogError> {
+        let mut catalogs = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens: HashSet<String> = HashSet::new();
+        loop {
+            match self.list_catalogs_page(page_token.as_deref()).await? {
+                ListCatalogsResponse::Success {
+                    catalogs: page,
+                    next_page_token,
+                } => {
+                    catalogs.extend(page);
+                    let Some(next_page_token) = next_page_token.filter(|token| !token.is_empty())
+                    else {
+                        break;
+                    };
+                    if !seen_tokens.insert(next_page_token.clone()) {
+                        return Err(UnityCatalogError::PaginationCycle {
+                            endpoint: "catalogs",
+                            page_token: next_page_token,
+                        });
+                    }
+                    page_token = Some(next_page_token);
+                }
+                ListCatalogsResponse::Error(error) => {
+                    return Ok(ListCatalogsResponse::Error(error));
+                }
+            }
+        }
+        Ok(ListCatalogsResponse::Success {
+            catalogs,
+            next_page_token: None,
+        })
+    }
+
+    async fn list_catalogs_page(
+        &self,
+        page_token: Option<&str>,
+    ) -> Result<ListCatalogsResponse, UnityCatalogError> {
         tracing::event!(
             tracing::Level::DEBUG,
             "Listing catalogs: {}",
             self.catalog_url()
         );
         let token = self.get_credential().await?;
-        let resp = self
+        let mut request = self
             .client
             .get(format!("{}/catalogs", self.catalog_url()))
-            .header(AUTHORIZATION, token)
-            .send()
-            .await?;
+            .header(AUTHORIZATION, token);
+        if let Some(page_token) = page_token {
+            request = request.query(&[("page_token", page_token)]);
+        }
+        let resp = request.send().await?;
         Ok(resp.json().await?)
     }
 
@@ -779,19 +890,63 @@ impl UnityCatalog {
     where
         S: Into<String> + Debug,
     {
+        let catalog_name = catalog_name.into();
+        let mut schemas = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens: HashSet<String> = HashSet::new();
+        loop {
+            match self
+                .list_schemas_page(&catalog_name, page_token.as_deref())
+                .await?
+            {
+                ListSchemasResponse::Success {
+                    schemas: page,
+                    next_page_token,
+                } => {
+                    schemas.extend(page);
+                    let Some(next_page_token) = next_page_token.filter(|token| !token.is_empty())
+                    else {
+                        break;
+                    };
+                    if !seen_tokens.insert(next_page_token.clone()) {
+                        return Err(UnityCatalogError::PaginationCycle {
+                            endpoint: "schemas",
+                            page_token: next_page_token,
+                        });
+                    }
+                    page_token = Some(next_page_token);
+                }
+                ListSchemasResponse::Error(error) => {
+                    return Ok(ListSchemasResponse::Error(error));
+                }
+            }
+        }
+        Ok(ListSchemasResponse::Success {
+            schemas,
+            next_page_token: None,
+        })
+    }
+
+    async fn list_schemas_page(
+        &self,
+        catalog_name: &str,
+        page_token: Option<&str>,
+    ) -> Result<ListSchemasResponse, UnityCatalogError> {
         tracing::event!(
             tracing::Level::DEBUG,
             "Listing schemas: {}",
             self.catalog_url()
         );
         let token = self.get_credential().await?;
-        let resp = self
+        let mut request = self
             .client
             .get(format!("{}/schemas", self.catalog_url()))
             .header(AUTHORIZATION, token)
-            .query(&[("catalog_name", catalog_name.into())])
-            .send()
-            .await?;
+            .query(&[("catalog_name", catalog_name)]);
+        if let Some(page_token) = page_token {
+            request = request.query(&[("page_token", page_token)]);
+        }
+        let resp = request.send().await?;
         Ok(resp.json().await?)
     }
 
@@ -823,6 +978,31 @@ impl UnityCatalog {
                 schema_name.into()
             ))
             .header(AUTHORIZATION, token)
+            .send()
+            .await?;
+        Ok(resp.json().await?)
+    }
+
+    /// Creates a schema in a catalog through Unity Catalog's native schema API.
+    ///
+    /// Unity Catalog performs ownership assignment and authorization. This
+    /// client neither derives an owner nor interprets grants.
+    #[instrument(skip(self))]
+    pub async fn create_schema(
+        &self,
+        request: &CreateSchemaRequest,
+    ) -> Result<CreateSchemaResponse, UnityCatalogError> {
+        tracing::event!(
+            tracing::Level::DEBUG,
+            "Creating schema: {}",
+            self.catalog_url()
+        );
+        let token = self.get_credential().await?;
+        let resp = self
+            .client
+            .post(format!("{}/schemas", self.catalog_url()))
+            .header(AUTHORIZATION, token)
+            .json(request)
             .send()
             .await?;
         Ok(resp.json().await?)
@@ -1076,6 +1256,13 @@ impl ObjectStoreFactory for UnityCatalogFactory {
         table_uri: &Url,
         config: &StorageConfig,
     ) -> DeltaResult<(ObjectStoreRef, Path)> {
+        if let Some(access) = managed::declared_access(config)? {
+            let log_store = UnityCatalogBuilder::execute_uc_future(managed::open_table(
+                table_uri, config, access,
+            ))??;
+            return Ok((log_store.object_store(), Path::parse(table_uri.path())?));
+        }
+
         let store = if let Some(managed) = resolve_managed_table(config, table_uri)?
             && is_table_managed(&managed)
             && let Some(client) = managed.uc.delta_rest_client()
@@ -1150,6 +1337,12 @@ impl LogStoreFactory for UnityCatalogFactory {
         location: &Url,
         options: &StorageConfig,
     ) -> DeltaResult<Arc<dyn LogStore>> {
+        if let Some(access) = managed::declared_access(options)? {
+            return UnityCatalogBuilder::execute_uc_future(managed::open_table(
+                location, options, access,
+            ))?;
+        }
+
         if let Some(managed) = resolve_managed_table(options, location)?
             && is_table_managed(&managed)
             && let Some(rc) = managed.uc.delta_rest_client()
@@ -1272,6 +1465,12 @@ fn parse_uc_identity(location: &Url) -> Option<(String, String, String)> {
 
 /// Register an [ObjectStoreFactory] for common UnityCatalogFactory [Url] schemes
 pub fn register_handlers(_additional_prefixes: Option<Url>) {
+    // Opening a table builds the store of the location that the catalog returns. The factory for
+    // it must be registered before, because `with_options` runs while the map of factories is
+    // locked for reading.
+    #[cfg(feature = "aws")]
+    deltalake_aws::register_handlers(None);
+
     let factory = Arc::new(UnityCatalogFactory::default());
     let url = Url::parse("uc://").unwrap();
     object_store_factories().insert(url.clone(), factory.clone());

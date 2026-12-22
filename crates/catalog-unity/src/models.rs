@@ -81,6 +81,9 @@ pub enum ListSchemasResponse {
     Success {
         /// The schemas within the parent catalog
         schemas: Vec<Schema>,
+        /// Opaque continuation token for the next page, when one exists.
+        #[serde(default)]
+        next_page_token: Option<String>,
     },
     /// Error response
     Error(ErrorResponse),
@@ -102,6 +105,32 @@ pub enum GetTableResponse {
 #[serde(untagged)]
 #[non_exhaustive]
 pub enum GetSchemaResponse {
+    /// Successful response
+    Success(Box<Schema>),
+    /// Error response
+    Error(ErrorResponse),
+}
+
+/// Create schema request
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct CreateSchemaRequest {
+    /// Name of the schema relative to its parent catalog.
+    pub name: String,
+    /// Name of the parent catalog.
+    pub catalog_name: String,
+    /// User-provided description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    /// Properties attached to the schema securable.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub properties: HashMap<String, String>,
+}
+
+/// Create schema response
+#[derive(Deserialize, Debug)]
+#[serde(untagged)]
+#[non_exhaustive]
+pub enum CreateSchemaResponse {
     /// Successful response
     Success(Box<Schema>),
     /// Error response
@@ -165,20 +194,20 @@ pub enum CatalogType {
 #[derive(Deserialize, Default, Debug)]
 #[serde(default)]
 pub struct Catalog {
-    pub created_by: String,
+    pub created_by: Option<String>,
     pub name: String,
-    pub updated_by: String,
+    pub updated_by: Option<String>,
     pub isolation_mode: IsolationMode,
     pub catalog_type: CatalogType,
-    pub storage_root: String,
+    pub storage_root: Option<String>,
     pub provider_name: String,
-    pub storage_location: String,
+    pub storage_location: Option<String>,
     pub properties: HashMap<String, String>,
     pub share_name: String,
-    pub comment: String,
+    pub comment: Option<String>,
     pub created_at: i64,
-    pub owner: String,
-    pub updated_at: i64,
+    pub owner: Option<String>,
+    pub updated_at: Option<i64>,
     pub metastore_id: String,
     pub enabled_predictive_optimization: String,
     pub effective_predictive_optimization_flag: EffectivePredictiveOptimizationFlag,
@@ -223,34 +252,38 @@ pub struct EffectivePredictiveOptimizationFlag {
 /// A schema within a catalog
 #[derive(Deserialize, Default, Debug)]
 pub struct Schema {
+    /// Stable Unity Catalog identifier for this schema securable.
+    #[serde(default)]
+    pub schema_id: String,
+
     /// Username of schema creator.
     #[serde(default)]
-    pub created_by: String,
+    pub created_by: Option<String>,
 
     /// Name of schema, relative to parent catalog.
     pub name: String,
 
     /// Username of user who last modified schema.
     #[serde(default)]
-    pub updated_by: String,
+    pub updated_by: Option<String>,
 
     /// Full name of schema, in form of catalog_name.schema_name.
     pub full_name: String,
 
     /// The type of the parent catalog. Unity Catalog OSS does not return it.
     #[serde(default)]
-    pub catalog_type: String,
+    pub catalog_type: Option<String>,
 
     /// Name of parent catalog.
     pub catalog_name: String,
 
     /// Storage root URL for managed tables within schema.
     #[serde(default)]
-    pub storage_root: String,
+    pub storage_root: Option<String>,
 
     /// Storage location for managed tables within schema.
     #[serde(default)]
-    pub storage_location: String,
+    pub storage_location: Option<String>,
 
     /// A map of key-value properties attached to the securable.
     #[serde(default)]
@@ -258,7 +291,7 @@ pub struct Schema {
 
     /// User-provided free-form text description.
     #[serde(default)]
-    pub comment: String,
+    pub comment: Option<String>,
 
     /// Time at which this schema was created, in epoch milliseconds.
     #[serde(default)]
@@ -266,15 +299,15 @@ pub struct Schema {
 
     /// Username of current owner of schema.
     #[serde(default)]
-    pub owner: String,
+    pub owner: Option<String>,
 
     /// Time at which this schema was created, in epoch milliseconds.
     #[serde(default)]
-    pub updated_at: i64,
+    pub updated_at: Option<i64>,
 
     /// Unique identifier of parent metastore. Unity Catalog OSS does not return it.
     #[serde(default)]
-    pub metastore_id: String,
+    pub metastore_id: Option<String>,
 }
 
 #[derive(Deserialize, Default, Debug)]
@@ -860,6 +893,62 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn native_catalog_optional_comment_is_nullable() {
+        for comment in [serde_json::Value::Null, serde_json::json!("description")] {
+            let response = serde_json::json!({
+                "catalogs": [{"name": "catalog", "id": "catalog-id",
+                    "comment": comment, "storage_root": null,
+                    "storage_location": null, "owner": "owner"}],
+                "next_page_token": null
+            });
+            let parsed: ListCatalogsResponse = serde_json::from_value(response).unwrap();
+            let ListCatalogsResponse::Success { catalogs, .. } = parsed else {
+                panic!("a native catalog response must not decode as an API error");
+            };
+            assert_eq!(catalogs[0].comment.as_deref(), comment.as_str());
+        }
+        let absent: Catalog =
+            serde_json::from_value(serde_json::json!({"name":"catalog"})).unwrap();
+        assert!(absent.comment.is_none());
+        for invalid in [serde_json::json!(1), serde_json::json!({})] {
+            assert!(
+                serde_json::from_value::<Catalog>(serde_json::json!({
+                    "name":"catalog", "comment":invalid
+                }))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn native_schema_optional_comment_is_nullable() {
+        for comment in [serde_json::Value::Null, serde_json::json!("description")] {
+            let response = serde_json::json!({
+                "name": "schema", "catalog_name": "catalog",
+                "full_name": "catalog.schema", "schema_id": "schema-id",
+                "owner": "owner", "properties": {}, "comment": comment,
+                "created_at": 1, "updated_at": 1
+            });
+            let parsed: GetSchemaResponse = serde_json::from_value(response.clone()).unwrap();
+            let GetSchemaResponse::Success(schema) = parsed else {
+                panic!("a native schema response must not decode as an API error");
+            };
+            assert_eq!(schema.comment.as_deref(), comment.as_str());
+            let mut absent = response;
+            absent.as_object_mut().unwrap().remove("comment");
+            let parsed: Schema = serde_json::from_value(absent).unwrap();
+            assert!(parsed.comment.is_none());
+        }
+        for invalid in [serde_json::json!(1), serde_json::json!({})] {
+            let response = serde_json::json!({
+                "name": "schema", "catalog_name": "catalog",
+                "full_name": "catalog.schema", "comment": invalid
+            });
+            assert!(serde_json::from_value::<Schema>(response).is_err());
+        }
+    }
+
+    #[test]
     fn test_response_errors() {
         let list_schemas: Result<ListSchemasResponse, _> = serde_json::from_str(ERROR_RESPONSE);
         assert!(list_schemas.is_ok());
@@ -935,7 +1024,7 @@ pub(crate) mod tests {
 
         let list: ListSchemasResponse =
             serde_json::from_str(&format!(r#"{{"schemas": [{body}]}}"#)).unwrap();
-        assert!(matches!(list, ListSchemasResponse::Success { schemas } if schemas.len() == 1));
+        assert!(matches!(list, ListSchemasResponse::Success { schemas, .. } if schemas.len() == 1));
     }
 
     #[test]

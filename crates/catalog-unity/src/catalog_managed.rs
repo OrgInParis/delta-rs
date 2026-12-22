@@ -38,7 +38,7 @@ pub trait CommitCoordinator: Send + Sync + Debug {
     async fn publish(&self, store: &ObjectStoreRef, up_to: Version) -> DeltaResult<()>;
 }
 
-fn staged_commit_path(file_name: &str) -> DeltaResult<Path> {
+pub(crate) fn staged_commit_path(file_name: &str) -> DeltaResult<Path> {
     Ok(Path::from(format!(
         "_delta_log/_staged_commits/{}",
         staged_file_name(file_name)?
@@ -113,7 +113,7 @@ impl UnityCommitCoordinator {
 
 /// The staged-commit `file_name` and object-store `Path` for `version` under
 /// `_delta_log/_staged_commits/`, using a random UUID to keep concurrent writers' files distinct.
-fn staged_commit_file(version: Version, uuid: Uuid) -> (String, Path) {
+pub(crate) fn staged_commit_file(version: Version, uuid: Uuid) -> (String, Path) {
     let file_name = format!("{version:020}.{uuid}.json");
     let path = Path::from(format!("_delta_log/_staged_commits/{file_name}"));
     (file_name, path)
@@ -136,7 +136,7 @@ fn commit_failed(msg: String) -> TransactionError {
     }
 }
 
-async fn classify_attempt(
+pub(crate) async fn classify_attempt(
     store: &dyn ObjectStore,
     version: Version,
     file_name: &str,
