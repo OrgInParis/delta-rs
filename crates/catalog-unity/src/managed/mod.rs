@@ -14,6 +14,7 @@ use deltalake_core::kernel::Version;
 use deltalake_core::logstore::{LogStoreRef, StorageConfig};
 use deltalake_core::{DeltaResult, DeltaTableBuilder, DeltaTableError, ensure_table_uri};
 use reqwest::Url;
+use unity_catalog_delta_client_api::Commit;
 use uuid::Uuid;
 
 use crate::catalog_managed::CommitList;
@@ -29,6 +30,8 @@ pub use create::ManagedDeltaTableCreate;
 
 mod coordinator;
 mod create;
+#[cfg(test)]
+mod tests;
 mod updates;
 
 /// Storage options that name an identity of the caller. The catalog vends the only one.
@@ -106,6 +109,14 @@ pub enum CatalogManagedError {
         previous: Version,
         /// Version after the gap.
         actual: Version,
+    },
+    /// The catalog's unpublished commits do not end at its latest version.
+    #[error("the last unpublished commit has version {last}, but the latest version is {latest}")]
+    IncompleteCommits {
+        /// Version of the last unpublished commit.
+        last: Version,
+        /// Latest version of the table.
+        latest: Version,
     },
     /// The log holds another commit under a version than the one that the catalog ratified.
     #[error("the published commit {version} differs from the one that Unity Catalog ratified")]
@@ -214,6 +225,7 @@ struct ManagedTable {
     uuid: String,
     location: String,
     etag: String,
+    /// The commits that are not published yet, in ascending order and without a gap.
     commits: CommitList,
 }
 
@@ -235,11 +247,40 @@ impl TryFrom<DeltaLoadTableResponse> for ManagedTable {
             uuid: metadata.table_uuid,
             location: metadata.location,
             etag: metadata.etag,
-            commits: CommitList {
-                commits: load.commits,
-                max_version: version_from_wire("latest-table-version", latest)?,
-            },
+            commits: unpublished_commits(load.commits, latest)?,
         })
+    }
+}
+
+/// Order `commits`, and check that they lead to the version `latest` without a gap.
+fn unpublished_commits(
+    mut commits: Vec<Commit>,
+    latest: i64,
+) -> Result<CommitList, CatalogManagedError> {
+    let max_version = version_from_wire("latest-table-version", latest)?;
+    commits.sort_unstable_by_key(|commit| commit.version);
+    let mut last = None;
+    for commit in &commits {
+        let version = version_from_wire("commit", commit.version)?;
+        if let Some(previous) = last
+            && version != previous + 1
+        {
+            return Err(CatalogManagedError::CommitGap {
+                previous,
+                actual: version,
+            });
+        }
+        last = Some(version);
+    }
+    match last {
+        Some(last) if last != max_version => Err(CatalogManagedError::IncompleteCommits {
+            last,
+            latest: max_version,
+        }),
+        Some(_) | None => Ok(CommitList {
+            commits,
+            max_version,
+        }),
     }
 }
 

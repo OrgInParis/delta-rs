@@ -264,31 +264,18 @@ impl CommitCoordinator for TableCoordinator {
     }
 
     async fn publish(&self, store: &ObjectStoreRef, up_to: Version) -> DeltaResult<()> {
-        let mut commits = self.load().await?.commits.commits;
-        commits.sort_by_key(|commit| commit.version);
-
-        let mut published: Option<Version> = None;
-        for commit in commits {
+        let mut published = None;
+        for commit in self.load().await?.commits.commits {
             let version = version_from_wire("commit", commit.version)?;
             if version > up_to {
                 break;
             }
-            if let Some(previous) = published
-                && version != previous + 1
-            {
-                return Err(CatalogManagedError::CommitGap {
-                    previous,
-                    actual: version,
-                }
-                .into());
-            }
             publish_commit(store, version, &commit).await?;
-            published = Some(version);
+            published = Some(commit.version);
         }
-        let Some(published) = published else {
+        let Some(latest_published_version) = published else {
             return Ok(());
         };
-        let latest_published_version = version_to_wire(published)?;
         self.update(
             vec![self.same_table()],
             vec![DeltaTableUpdate::SetLatestBackfilledVersion {
