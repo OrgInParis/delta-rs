@@ -437,6 +437,16 @@ pub trait LogStore: Send + Sync + AsAny {
     /// Get the object store rooted at the root of the storage system (not the table root).
     fn root_object_store(&self) -> Arc<dyn ObjectStore>;
 
+    /// Get the root object store for a registration that outlives the current operation, such as
+    /// the one in a DataFusion session.
+    ///
+    /// Equals [`LogStore::root_object_store`] unless the store is operation-scoped. A scoped store
+    /// returns the one of its parent, because its own refuses every call once the scope is closed.
+    #[cfg(feature = "datafusion")]
+    fn session_object_store(&self) -> Arc<dyn ObjectStore> {
+        self.root_object_store()
+    }
+
     /// Get a kernel [`Engine`] backed by this log store's root object store.
     fn engine(&self) -> Arc<dyn Engine> {
         get_engine(self.root_object_store())
@@ -593,6 +603,11 @@ impl<T: LogStore + ?Sized> LogStore for Arc<T> {
 
     fn root_object_store(&self) -> Arc<dyn ObjectStore> {
         T::root_object_store(self)
+    }
+
+    #[cfg(feature = "datafusion")]
+    fn session_object_store(&self) -> Arc<dyn ObjectStore> {
+        T::session_object_store(self)
     }
 
     fn engine(&self) -> Arc<dyn Engine> {

@@ -286,7 +286,7 @@ impl Committer for ScopedCommitter {
 /// Crate-private adapter over a parent store and an [`OperationContext`].
 ///
 /// Log reads (`read_commit_entry`, `get_latest_version`, `refresh`, `config`, `root_url`,
-/// `object_store_url`) go to the parent. Writes (`object_store`,
+/// `session_object_store`, `object_store_url`) go to the parent. Writes (`object_store`,
 /// `root_object_store`, `engine`, `write_root_url`, `committer`) go to the context.
 /// `begin_operation` forwards to the parent so that post-commit work can open a sibling scope.
 /// After the scope is finished or aborted every write-side handle returns [`ScopeClosed`].
@@ -368,6 +368,11 @@ impl LogStore for ScopedLogStore {
 
     fn root_object_store(&self) -> Arc<dyn ObjectStore> {
         self.root_object_store.clone()
+    }
+
+    #[cfg(feature = "datafusion")]
+    fn session_object_store(&self) -> Arc<dyn ObjectStore> {
+        self.parent.session_object_store()
     }
 
     fn committer(&self) -> Arc<dyn Committer> {
