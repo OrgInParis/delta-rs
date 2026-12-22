@@ -538,7 +538,7 @@ impl std::future::IntoFuture for CreateBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernel::transaction::PROTOCOL;
+    use crate::kernel::transaction::{PROTOCOL, TableReference, TransactionError};
     use crate::table::config::TableProperty;
     use crate::writer::test_utils::get_delta_schema;
     use delta_kernel::table_features::TableFeature;
@@ -670,19 +670,27 @@ mod tests {
             .with_columns(schema.fields().cloned());
         let commit_properties = create.commit_properties.clone();
         let (table, actions, operation) = create.into_table_and_actions().await.unwrap();
-        let prepared = CommitBuilder::from(commit_properties)
-            .with_actions(actions)
-            .build(None, table.log_store.clone(), operation)
-            .into_prepared_commit_future()
-            .await
-            .unwrap();
-
-        let error = match prepared.commit_initial_without_retry().await {
-            Ok(_) => panic!("an existing version zero must refuse without retry"),
-            Err(error) => error,
-        };
-        assert!(matches!(error, DeltaTableError::VersionAlreadyExists(0)));
-        assert_eq!(log_store.get_latest_version(0).await.unwrap(), 0);
+        let state = existing.snapshot().unwrap();
+        for (state, expected) in [
+            (None, DeltaTableError::VersionAlreadyExists(0)),
+            (
+                Some(state as &dyn TableReference),
+                TransactionError::StrictInitialCommitWithTableState.into(),
+            ),
+        ] {
+            let prepared = CommitBuilder::from(commit_properties.clone())
+                .with_actions(actions.clone())
+                .build(state, table.log_store.clone(), operation.clone())
+                .into_prepared_commit_future()
+                .await
+                .unwrap();
+            let error = match prepared.commit_initial_without_retry().await {
+                Ok(_) => panic!("an existing version zero must refuse without retry"),
+                Err(error) => error,
+            };
+            assert_eq!(format!("{error:?}"), format!("{expected:?}"));
+            assert_eq!(log_store.get_latest_version(0).await.unwrap(), 0);
+        }
     }
 
     #[tokio::test]

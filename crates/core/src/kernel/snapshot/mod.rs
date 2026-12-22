@@ -1677,6 +1677,17 @@ mod tests {
         },
     };
 
+    #[tokio::test]
+    async fn a_scan_of_a_state_reads_its_version() -> TestResult {
+        let log_store = TestTables::Simple.table_builder()?.build_storage()?;
+        for version in [0, 2] {
+            let state = EagerSnapshot::try_new(log_store.as_ref(), Some(version)).await?;
+            let scan = state.scan_builder().build()?;
+            assert_eq!(scan.snapshot().version(), version);
+        }
+        Ok(())
+    }
+
     impl Snapshot {
         /// Build an in-memory snapshot from the given commits for use in tests.
         pub async fn new_test<'a>(

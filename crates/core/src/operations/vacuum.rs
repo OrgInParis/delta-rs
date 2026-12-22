@@ -1640,6 +1640,44 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn the_two_commits_of_a_vacuum_can_have_different_properties() -> DeltaResult<()> {
+        let properties = |step: &str| {
+            CommitProperties::default().with_metadata([("step".to_owned(), json!(step))])
+        };
+        for (start, steps) in [(None, ["end", "end"]), (Some("start"), ["start", "end"])] {
+            let table = DeltaTable::new_in_memory()
+                .write([crate::writer::test_utils::get_record_batch(None, false)])
+                .await?;
+            let (table, _) = table.delete().await?;
+            let mut vacuum = table
+                .vacuum()
+                .with_retention_period(Duration::hours(0))
+                .with_enforce_retention_duration(false)
+                .with_commit_properties(properties("end"));
+            if let Some(start) = start {
+                vacuum = vacuum.with_start_commit_properties(properties(start));
+            }
+
+            let (table, result) = vacuum.await?;
+
+            assert_eq!(result.files_deleted.len(), 1);
+            let mut commits: Vec<_> = table.history(Some(2)).try_collect().await?;
+            commits.reverse();
+            let operations: Vec<_> = commits.iter().map(|commit| &commit.operation).collect();
+            assert_eq!(
+                operations,
+                [
+                    &Some("VACUUM START".to_owned()),
+                    &Some("VACUUM END".to_owned())
+                ]
+            );
+            let found: Vec<_> = commits.iter().map(|commit| &commit.info["step"]).collect();
+            assert_eq!(found, steps);
+        }
+        Ok(())
+    }
+
     /// This test simply ensures that with_keep_versions invocation of [VacuumBuilder] removes
     /// fewer files than a full vacuum.
     #[tokio::test]

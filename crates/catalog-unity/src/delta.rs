@@ -904,7 +904,10 @@ async fn decode_delta_response<T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::UnityCatalogBuilder;
     use deltalake_core::kernel::{ArrayType, MapType};
+    use httpmock::MockServer;
+    use serde_json::json;
 
     fn credential(
         prefix: &str,
@@ -932,15 +935,132 @@ mod tests {
         assert!(DeltaTableReference::try_from_uri("uc://catalog..table").is_err());
         assert!(DeltaTableReference::try_from_uri("uc://catalog.schema.table/path").is_err());
         assert!(DeltaTableReference::try_from_uri("uc://catalog.schema.table?query=1").is_err());
+        for other in [
+            "catalog.schema.table",
+            "uc://",
+            "uc:catalog.schema.table",
+            "uc://user@catalog.schema.table",
+            "uc://:secret@catalog.schema.table",
+            "uc://catalog.schema.table:443",
+            "uc://catalog.schema.table#part",
+        ] {
+            let error = DeltaTableReference::try_from_uri(other).unwrap_err();
+            assert!(
+                matches!(&error, UnityCatalogError::InvalidDeltaTableReference { table_uri }
+                    if table_uri == other),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reference_needs_each_of_its_parts() {
+        let reference = |catalog: &str, schema: &str, table: &str| {
+            DeltaTableReference::new(catalog.into(), schema.into(), table.into())
+        };
+        let whole = reference("catalog", "schema", "table").unwrap();
+        assert_eq!(
+            [whole.catalog(), whole.schema(), whole.table()],
+            ["catalog", "schema", "table"]
+        );
+        for (parts, uri) in [
+            (["", "schema", "table"], "uc://.schema.table"),
+            (["catalog", "", "table"], "uc://catalog..table"),
+            (["catalog", "schema", ""], "uc://catalog.schema."),
+        ] {
+            let error = reference(parts[0], parts[1], parts[2]).unwrap_err();
+            assert!(
+                matches!(&error, UnityCatalogError::InvalidDeltaTableReference { table_uri }
+                    if table_uri == uri),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_operation_has_the_name_that_the_catalog_uses() {
+        for (operation, name) in [
+            (DeltaCredentialOperation::Read, "READ"),
+            (DeltaCredentialOperation::ReadWrite, "READ_WRITE"),
+        ] {
+            assert_eq!(operation.to_string(), name);
+            assert_eq!(serde_json::to_value(operation).unwrap(), name);
+        }
+    }
+
+    /// The error that the client makes of an answer of the catalog.
+    async fn refused(status: u16, body: &str) -> UnityCatalogError {
+        let server = MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.path("/api/2.1/unity-catalog/delta/v1/config");
+                then.status(status).body(body);
+            })
+            .await;
+        let catalog = UnityCatalogBuilder::builder()
+            .workspace_url(server.base_url())
+            .bearer_token("test_token")
+            .allow_http_url(true)
+            .build()
+            .build()
+            .unwrap();
+        catalog.delta_catalog_config("main").await.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn an_error_of_the_catalog_keeps_its_type_and_message() {
+        let error = |code: u16| {
+            let error = json!({"message": "no catalog", "type": "NotFoundException", "code": code});
+            json!({ "error": error }).to_string()
+        };
+        for (body, kind, text) in [
+            (error(404), "NotFoundException", "no catalog"),
+            (
+                error(400),
+                "NotFoundException",
+                "no catalog (body code 400, HTTP status 404)",
+            ),
+            (
+                "<html>".to_owned(),
+                "UnparseableErrorResponse",
+                "The response body did not match DeltaErrorResponse.",
+            ),
+        ] {
+            let error = refused(404, &body).await;
+            assert_eq!(error.delta_error_type(), Some(kind));
+            assert!(
+                matches!(&error, UnityCatalogError::DeltaApi { status: 404, message, .. }
+                    if message == text),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_its_fields_is_an_error() {
+        let error = refused(200, "{}").await;
+        assert_eq!(error.delta_error_type(), None);
+        assert!(
+            matches!(
+                error,
+                UnityCatalogError::InvalidDeltaResponse {
+                    response: "configuration",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]
     fn catalog_schema_serializes_complex_types_with_kebab_case_members() {
-        let schema = KernelStructType::try_new([StructField::new(
-            "nested",
-            ArrayType::new(MapType::new(DataType::STRING, DataType::LONG, true), false),
-            true,
-        )])
+        let list = ArrayType::new(MapType::new(DataType::STRING, DataType::LONG, true), false);
+        let person = KernelStructType::try_new([StructField::new("names", list.clone(), true)])
+            .expect("valid struct of a Delta schema");
+        let schema = KernelStructType::try_new([
+            StructField::new("nested", list, true),
+            StructField::new("person", person, true),
+        ])
         .expect("valid nested Delta schema");
         let wire = serde_json::to_value(DeltaStructType::from(schema.clone()))
             .expect("catalog schema is serializable");
@@ -955,6 +1075,9 @@ mod tests {
         assert_eq!(map["value-type"], "long");
         assert_eq!(map["value-contains-null"], true);
         assert!(map.get("valueContainsNull").is_none());
+        let person = &wire["fields"][1]["type"];
+        assert_eq!(person["type"], "struct");
+        assert_eq!(&person["fields"][0]["type"], array);
 
         let update = serde_json::to_value(DeltaTableUpdate::SetColumns {
             columns: schema.into(),
@@ -998,6 +1121,7 @@ mod tests {
             .expect("the exact unexpired write credential is selected");
         assert_eq!(selected.prefix(), "s3://bucket/table/");
         assert_eq!(selected.options()["AWS_SESSION_TOKEN"], "session");
+        assert_eq!(selected.expiration_time_ms(), now + 10_000);
     }
 
     #[test]

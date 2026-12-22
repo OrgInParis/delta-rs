@@ -4421,7 +4421,12 @@ mod tests {
             node: Arc::new(ApplicationNode { input: source_plan }),
         });
 
-        let error = DeltaPlanner::with_extension_planners(Vec::new())
+        let planner = DeltaPlanner::with_extension_planners(Vec::new());
+        assert_eq!(
+            format!("{planner:?}"),
+            "ComposedDeltaPlanner { application_planner_count: 0 }"
+        );
+        let error = planner
             .create_physical_plan(&plan, &source_state)
             .await
             .expect_err("an unclaimed application node is not executable");

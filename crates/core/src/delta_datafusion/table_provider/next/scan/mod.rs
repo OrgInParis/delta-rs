@@ -1257,7 +1257,7 @@ mod tests {
     use datafusion::{
         error::DataFusionError,
         physical_plan::collect,
-        prelude::{col, lit},
+        prelude::{SessionConfig, SessionContext, col, lit},
     };
     use delta_kernel::FileMeta;
     use object_store::{ObjectStoreExt as _, memory::InMemory, path::Path};
@@ -1277,6 +1277,21 @@ mod tests {
     };
 
     use super::{plan::build_parquet_predicate_schema, *};
+
+    #[test]
+    fn one_isolated_partition_reads_all_files_of_a_scan_that_needs_one_stream() {
+        let partitions = |work_stealing: bool, needs_one_stream: bool| {
+            let mut config = SessionConfig::new().with_target_partitions(4);
+            let execution = &mut config.options_mut().execution;
+            execution.enable_file_stream_work_stealing = work_stealing;
+            let session = SessionContext::new_with_config(config).state();
+            scan_partitions(&session, needs_one_stream)
+        };
+        assert_eq!(partitions(false, true), 1);
+        assert_eq!(partitions(false, false), 4);
+        assert_eq!(partitions(true, true), 4);
+        assert_eq!(partitions(true, false), 4);
+    }
 
     #[test]
     fn test_partitioned_files_to_file_groups_respects_dictionary_cardinality_limit() {

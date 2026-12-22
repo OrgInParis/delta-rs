@@ -509,12 +509,39 @@ mod tests {
             .replace_children(vec![], recompute)
             .unwrap();
         assert!(Arc::ptr_eq(&unchanged, &(Arc::clone(&scan) as _)));
-        let child = Arc::clone(&scan) as _;
+        let child: Arc<dyn ExecutionPlan> = Arc::clone(&scan) as _;
+        for error in [
+            Arc::clone(&scan).replace_children(vec![Arc::clone(&child)], recompute),
+            Arc::clone(&scan).with_new_children(vec![Arc::clone(&child)]),
+        ] {
+            assert_eq!(
+                error.unwrap_err().strip_backtrace(),
+                "Error during planning: Delta CDF transport: a scan has no children"
+            );
+        }
+
+        let (codec, converter) = (DeltaExecutionCodec, DefaultPhysicalProtoConverter {});
+        let mut bytes = Vec::new();
+        codec
+            .try_encode(Arc::clone(&child), &mut bytes, &converter)
+            .unwrap();
+        let context = SessionContext::new().task_ctx();
         assert_eq!(
-            scan.replace_children(vec![child], recompute)
+            codec
+                .try_decode(&bytes, &[child], &context, &converter)
                 .unwrap_err()
                 .strip_backtrace(),
-            "Error during planning: Delta CDF transport: a scan has no children"
+            "Error during planning: Delta physical transport: CDF source has no relational children"
+        );
+    }
+
+    #[test]
+    fn a_changed_file_scan_needs_a_data_source() {
+        let error =
+            CdfScanExec::of(&EmptyExec::new(Arc::new(arrow_schema::Schema::empty()))).unwrap_err();
+        assert_eq!(
+            error.strip_backtrace(),
+            "Error during planning: Delta CDF transport: a changed file scan is no data source"
         );
     }
 

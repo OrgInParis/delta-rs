@@ -154,7 +154,7 @@ async fn unity_client() {
     let catalog_names: Vec<_> = catalogs.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(catalog_names, [CATALOG]);
 
-    let ListSchemasResponse::Success { schemas } = client.list_schemas(CATALOG).await.unwrap()
+    let ListSchemasResponse::Success { schemas, .. } = client.list_schemas(CATALOG).await.unwrap()
     else {
         panic!("expected the schemas");
     };

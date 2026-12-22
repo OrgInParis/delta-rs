@@ -1521,15 +1521,157 @@ impl std::fmt::Debug for UnityCatalog {
 
 #[cfg(test)]
 mod tests {
-    use crate::UnityCatalogBuilder;
     use crate::client::token::TemporaryToken;
     use crate::credential::TokenCredential;
+    use crate::models::{
+        CreateSchemaRequest, CreateSchemaResponse, ListCatalogsResponse, ListSchemasResponse,
+    };
+    use crate::{UnityCatalog, UnityCatalogBuilder, UnityCatalogError};
+    use httpmock::{Method, MockServer};
     use reqwest_middleware::ClientWithMiddleware;
+    use serde_json::{Value, json};
     use std::collections::HashMap;
+
+    /// A client of the catalog that `server` plays.
+    fn catalog(server: &MockServer) -> UnityCatalog {
+        UnityCatalogBuilder::builder()
+            .workspace_url(server.base_url())
+            .bearer_token("test_token")
+            .allow_http_url(true)
+            .build()
+            .build()
+            .unwrap()
+    }
+
+    /// `server` answers the request for the page `token` of a list with `body`.
+    async fn page(server: &MockServer, list: &str, token: Option<&str>, body: Value) {
+        server
+            .mock_async(|when, then| {
+                let when = when.path(format!("/api/2.1/unity-catalog/{list}"));
+                match token {
+                    Some(token) => when.query_param("page_token", token),
+                    None => when.query_param_missing("page_token"),
+                };
+                then.status(200).json_body(body);
+            })
+            .await;
+    }
+
+    fn schema(name: &str) -> Value {
+        json!({"name": name, "catalog_name": "main", "full_name": format!("main.{name}")})
+    }
+
+    #[tokio::test]
+    async fn catalogs_and_schemas_come_from_all_pages() {
+        let server = MockServer::start_async().await;
+        let first = json!({"catalogs": [{"name": "a"}, {"name": "b"}], "next_page_token": "2"});
+        page(&server, "catalogs", None, first).await;
+        let last = json!({"catalogs": [{"name": "c"}], "next_page_token": ""});
+        page(&server, "catalogs", Some("2"), last).await;
+        let first = json!({"schemas": [schema("x")], "next_page_token": "2"});
+        page(&server, "schemas", None, first).await;
+        page(
+            &server,
+            "schemas",
+            Some("2"),
+            json!({"schemas": [schema("y")]}),
+        )
+        .await;
+        let client = catalog(&server);
+
+        let ListCatalogsResponse::Success { catalogs, .. } = client.list_catalogs().await.unwrap()
+        else {
+            panic!("expected the catalogs");
+        };
+        let ListSchemasResponse::Success { schemas, .. } =
+            client.list_schemas("main").await.unwrap()
+        else {
+            panic!("expected the schemas");
+        };
+
+        let names: Vec<_> = catalogs.iter().map(|catalog| &catalog.name).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        let names: Vec<_> = schemas.iter().map(|schema| &schema.full_name).collect();
+        assert_eq!(names, ["main.x", "main.y"]);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_names_itself_as_the_next_one_is_an_error() {
+        let server = MockServer::start_async().await;
+        for (list, endless) in [
+            ("catalogs", json!({"catalogs": [], "next_page_token": "2"})),
+            ("schemas", json!({"schemas": [], "next_page_token": "2"})),
+        ] {
+            page(&server, list, None, endless.clone()).await;
+            page(&server, list, Some("2"), endless).await;
+        }
+        let client = catalog(&server);
+
+        for (list, error) in [
+            ("catalogs", client.list_catalogs().await.unwrap_err()),
+            ("schemas", client.list_schemas("main").await.unwrap_err()),
+        ] {
+            assert!(
+                matches!(&error, UnityCatalogError::PaginationCycle { endpoint, page_token }
+                    if *endpoint == list && page_token == "2"),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_of_a_later_page_is_the_result() {
+        let server = MockServer::start_async().await;
+        for (list, first) in [
+            ("catalogs", json!({"catalogs": [], "next_page_token": "2"})),
+            ("schemas", json!({"schemas": [], "next_page_token": "2"})),
+        ] {
+            page(&server, list, None, first).await;
+            let refusal = json!({"error_code": "PERMISSION_DENIED", "message": list});
+            page(&server, list, Some("2"), refusal).await;
+        }
+        let client = catalog(&server);
+
+        let ListCatalogsResponse::Error(error) = client.list_catalogs().await.unwrap() else {
+            panic!("expected the refusal");
+        };
+        assert_eq!(error.message, "catalogs");
+        let ListSchemasResponse::Error(error) = client.list_schemas("main").await.unwrap() else {
+            panic!("expected the refusal");
+        };
+        assert_eq!(error.message, "schemas");
+    }
+
+    #[tokio::test]
+    async fn the_catalog_creates_the_schema_that_a_caller_asks_for() {
+        let server = MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method(Method::POST)
+                    .path("/api/2.1/unity-catalog/schemas")
+                    .header("authorization", "Bearer test_token")
+                    .json_body(json!({"name": "x", "catalog_name": "main", "comment": "new"}));
+                then.status(200).json_body(schema("x"));
+            })
+            .await;
+        let request = CreateSchemaRequest {
+            name: "x".into(),
+            catalog_name: "main".into(),
+            comment: Some("new".into()),
+            properties: HashMap::new(),
+        };
+
+        let CreateSchemaResponse::Success(created) =
+            catalog(&server).create_schema(&request).await.unwrap()
+        else {
+            panic!("expected the schema");
+        };
+
+        assert_eq!(created.full_name, "main.x");
+    }
 
     #[tokio::test]
     async fn test_catalog_managed_user_agent_identifies_delta_rs() {
-        use httpmock::MockServer;
         use unity_catalog_delta_client_api::{
             Operation, TableIdentifier, UpdateTableClient, UpdateTableRequest,
         };
@@ -1546,13 +1688,7 @@ mod tests {
                     .json_body(serde_json::json!({"storage-credentials": []}));
             })
             .await;
-        let uc = UnityCatalogBuilder::builder()
-            .workspace_url(server.base_url())
-            .bearer_token("test_token")
-            .allow_http_url(true)
-            .build()
-            .build()
-            .unwrap();
+        let uc = catalog(&server);
 
         let read_result = uc
             .delta_rest_client()

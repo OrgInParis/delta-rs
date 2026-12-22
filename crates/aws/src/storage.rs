@@ -391,7 +391,9 @@ mod tests {
     use super::*;
 
     use crate::constants;
+    use aws_credential_types::{Credentials, provider::SharedCredentialsProvider};
     use deltalake_core::ObjectStoreError;
+    use httpmock::MockServer;
     use object_store::ObjectStoreExt as _;
     use object_store::memory::InMemory;
     use serial_test::serial;
@@ -553,6 +555,58 @@ mod tests {
                 options
             );
         });
+    }
+
+    /// The options name other credentials, which must sign nothing.
+    #[tokio::test]
+    #[serial]
+    async fn the_given_credentials_sign_the_requests() {
+        let server = MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.path("/bucket/table/file")
+                    .header_prefix("authorization", "AWS4-HMAC-SHA256 Credential=given/")
+                    .header("x-amz-security-token", "session");
+                then.status(200).body("data");
+            })
+            .await;
+        let options = StorageConfig::parse_options([
+            (constants::AWS_ENDPOINT_URL, server.base_url().as_str()),
+            (constants::AWS_REGION, "us-east-1"),
+            (constants::AWS_ALLOW_HTTP, "true"),
+            (constants::AWS_ACCESS_KEY_ID, "other"),
+            (constants::AWS_SECRET_ACCESS_KEY, "other"),
+        ])
+        .unwrap();
+        let credentials = Credentials::new("given", "secret", Some("session".into()), None, "test");
+        let url = Url::parse("s3://bucket/table").unwrap();
+
+        let (store, prefix) = S3ObjectStoreFactory::default()
+            .parse_url_with_credentials(&url, &options, SharedCredentialsProvider::new(credentials))
+            .unwrap();
+
+        assert_eq!(prefix, Path::from("table"));
+        let file = store.get(&prefix.join("file")).await.unwrap();
+        assert_eq!(file.bytes().await.unwrap(), "data");
+    }
+
+    #[test]
+    fn a_lock_or_an_option_permits_a_plain_rename() {
+        for (options, permitted) in [
+            (vec![], false),
+            (vec![(constants::AWS_S3_LOCKING_PROVIDER, "dynamodb")], true),
+            (vec![(constants::AWS_S3_ALLOW_UNSAFE_RENAME, "true")], true),
+        ] {
+            let options = options
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect();
+            let options = S3StorageOptions::from_map(&options).unwrap();
+            let store = AmazonS3Builder::new().with_bucket_name("bucket").build();
+            let store = aws_storage_handler(store.unwrap(), &options).unwrap();
+            let expected = format!("S3StorageBackend {{ allow_unsafe_rename: {permitted}, ");
+            assert!(store.to_string().starts_with(&expected), "{store}");
+        }
     }
 
     #[tokio::test]

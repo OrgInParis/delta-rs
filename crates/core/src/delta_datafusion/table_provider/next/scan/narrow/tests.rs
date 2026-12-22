@@ -290,16 +290,22 @@ mod scans {
             (3, NULL, 50, named_struct('city', NULL, 'zip', '13001'))
         ) AS people(id, name, age, address)";
 
-    /// A session with the table `t`, which has one file for each query in `files`.
-    async fn session(config: SessionConfig, files: &[&str]) -> SessionContext {
-        let context = SessionContext::new_with_config(config);
+    /// A table with one file for each query in `files`.
+    async fn table(files: &[&str]) -> DeltaTable {
+        let context = SessionContext::new();
         let mut table = DeltaTable::new_in_memory();
         for rows in files {
             let rows = context.sql(rows).await.unwrap().collect().await.unwrap();
             let write = table.write(rows).with_schema_mode(SchemaMode::Merge);
             table = write.await.unwrap();
         }
-        let provider = table.table_provider().await.unwrap();
+        table
+    }
+
+    /// A session with the table `t`, which has one file for each query in `files`.
+    async fn session(config: SessionConfig, files: &[&str]) -> SessionContext {
+        let provider = table(files).await.table_provider().await.unwrap();
+        let context = SessionContext::new_with_config(config);
         context.register_table("t", provider).unwrap();
         context
     }
@@ -378,6 +384,18 @@ mod scans {
         let (scanned, result) = run(&context, sql).await;
         assert_eq!(result, rows);
         assert_eq!(scanned, fields);
+    }
+
+    #[tokio::test]
+    async fn a_scan_with_row_offsets_reads_whole_structs() {
+        let provider = table(&[PEOPLE]).await.table_provider();
+        let provider = provider.with_row_offset_column("offset").await.unwrap();
+        let context = SessionContext::new_with_config(one_partition());
+        context.register_table("t", provider).unwrap();
+        let sql = r#"SELECT "offset", properties['name'] AS value FROM t WHERE id > 1 ORDER BY id"#;
+        let (scanned, result) = run(&context, sql).await;
+        assert_eq!(result, ["| 1      | Bob   |", "| 2      |       |"]);
+        assert_eq!(scanned, ["name", "age", "address.city", "address.zip"]);
     }
 
     /// The first file is older than the field `age`.

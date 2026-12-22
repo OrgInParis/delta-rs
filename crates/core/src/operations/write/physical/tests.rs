@@ -6,6 +6,7 @@
 use arrow_array::{Array, Int64Array, StringArray};
 use datafusion::catalog::memory::MemorySourceConfig;
 use datafusion::execution::SessionState;
+use datafusion::physical_plan::displayable;
 use datafusion::prelude::{DataFrame, SessionContext, col, lit};
 use object_store::memory::InMemory;
 use rstest::rstest;
@@ -547,6 +548,25 @@ async fn each_partition_writes_its_own_rows() {
         });
     }
     assert_eq!(written, [1, 0, 3]);
+
+    let (other, _) = write_of(&directory, &[vec![batch(&SECOND)]], &[]);
+    let other = Arc::clone(&write).with_new_children(vec![other]).unwrap();
+    assert_eq!(other.name(), "DeltaWriteExec");
+    let text = displayable(other.as_ref()).indent(false).to_string();
+    assert!(
+        text.starts_with("DeltaWriteExec\n  DataSourceExec: "),
+        "{text}"
+    );
+    let other = other.downcast_ref::<DeltaWriteExec>().unwrap();
+    let batches = results(other, 0).await.unwrap();
+    let actions = decode_write_result(&batches[1]).unwrap().0;
+    let [Action::Add(file)] = actions.as_slice() else {
+        panic!("{actions:?}");
+    };
+    let stats: Value = serde_json::from_str(file.stats.as_deref().unwrap()).unwrap();
+    assert_eq!(stats["minValues"]["id"], 5);
+    assert_eq!(stats["numRecords"], 2);
+
     let recompute = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
     let error = write.replace_children(vec![], recompute).unwrap_err();
     assert_eq!(
