@@ -556,6 +556,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use bytes::Bytes;
+    #[cfg(feature = "datafusion")]
+    use futures::TryStreamExt as _;
     use object_store::ObjectStoreExt as _;
     use object_store::path::Path;
 
@@ -592,6 +594,35 @@ mod tests {
         assert!(!scope.is_isolated());
         assert!(Arc::ptr_eq(scope.log_store(), &parent));
         scope.finish().await.unwrap();
+    }
+
+    /// A session of the caller goes on after the operation, whose own stores then refuse every
+    /// call.
+    #[cfg(feature = "datafusion")]
+    #[tokio::test]
+    async fn the_store_of_a_session_outlives_the_operation() {
+        let store = IsolatingLogStore::new();
+        let parent = create_table(&store).await.log_store();
+        let scope = OperationScope::open(&parent).await.unwrap();
+        assert!(scope.is_isolated());
+        let of_session = scope.log_store().session_object_store();
+        let of_operation = scope.log_store().root_object_store();
+        scope.finish().await.unwrap();
+
+        let commits = |listed: Vec<object_store::ObjectMeta>| {
+            let locations = listed.into_iter().map(|file| file.location.to_string());
+            locations
+                .filter(|location| location.ends_with("_delta_log/00000000000000000000.json"))
+                .count()
+        };
+        let listed = of_session.list(None).try_collect().await.unwrap();
+        assert_eq!(commits(listed), 1);
+        let error = of_operation
+            .list(None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("closed"), "{error}");
     }
 
     #[tokio::test]

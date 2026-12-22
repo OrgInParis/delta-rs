@@ -21,7 +21,10 @@ use deltalake_core::errors::DeltaTableError;
 use deltalake_core::kernel::transaction::{
     CommitBuilder, CommitConflictError, CommitProperties, TransactionError,
 };
-use deltalake_core::kernel::{Action, Add, DataType, PrimitiveType, StructField, StructType};
+use deltalake_core::kernel::{
+    Action, Add, DataType, DomainMetadata, PrimitiveType, StructField, StructType, TableFeatures,
+    Transaction,
+};
 use deltalake_core::logstore::parquet_reader::ParquetObjectReader;
 use deltalake_core::logstore::{
     LogStore, LogStoreConfig, LogStoreRef, ObjectStoreRef, get_actions,
@@ -1394,6 +1397,65 @@ async fn test_commit_interval() -> Result<(), Box<dyn Error>> {
 
     dt.update_state().await.unwrap();
     assert_eq!(dt.version().unwrap(), version + 2);
+    Ok(())
+}
+
+/// With a commit interval, optimize makes one commit for each partition here. Each commit has the
+/// transaction and the domain metadata of the caller.
+#[tokio::test]
+async fn every_commit_of_an_interval_has_the_properties_of_the_caller() -> Result<(), Box<dyn Error>>
+{
+    let context = setup_test(true).await?;
+    let mut table = context
+        .table
+        .add_feature()
+        .with_feature(TableFeatures::DomainMetadata)
+        .with_allow_protocol_versions_increase(true)
+        .await?;
+    let mut writer = RecordBatchWriter::for_table(&table)?;
+    for partition in ["2022-05-22", "2022-05-23"] {
+        for _ in 0..2 {
+            let rows = tuples_to_batch(vec![(1, 2), (1, 3), (1, 4)], partition)?;
+            write(&mut writer, &mut table, rows).await?;
+        }
+    }
+    let before = table.version().unwrap();
+
+    let state = DomainMetadata {
+        domain: "job.state".into(),
+        configuration: "{\"step\":1}".into(),
+        removed: false,
+    };
+    let (table, metrics) = table
+        .optimize()
+        .with_max_concurrent_tasks(1)
+        .with_min_commit_interval(Duration::ZERO)
+        .with_commit_properties(
+            CommitProperties::default()
+                .with_application_transaction(Transaction::new("job", 7))
+                .with_domain_metadata([state.clone()]),
+        )
+        .await?;
+
+    assert_eq!((metrics.num_files_added, metrics.num_files_removed), (2, 4));
+    assert_eq!(table.version(), Some(before + 2));
+    for version in [before + 1, before + 2] {
+        let commit = table.log_store().read_commit_entry(version).await?.unwrap();
+        let actions = get_actions(version, &commit)?;
+        let mut transactions = Vec::new();
+        let mut domains = Vec::new();
+        for action in actions {
+            match action {
+                Action::Txn(transaction) => {
+                    transactions.push((transaction.app_id, transaction.version));
+                }
+                Action::DomainMetadata(domain) => domains.push(domain),
+                _ => {}
+            }
+        }
+        assert_eq!(transactions, [("job".to_string(), 7)]);
+        assert_eq!(domains, std::slice::from_ref(&state));
+    }
     Ok(())
 }
 

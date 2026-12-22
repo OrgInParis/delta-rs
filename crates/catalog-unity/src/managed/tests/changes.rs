@@ -13,6 +13,16 @@ fn names(updates: &[Value]) -> Vec<&str> {
         .collect()
 }
 
+/// The names of the updates that come from the metadata of a commit.
+///
+/// Some operations also write the protocol of the table again. Whether they do is random, because
+/// they compare its lists of features after these went through a set.
+fn names_for_metadata(updates: &[Value]) -> Vec<&str> {
+    let mut names = names(updates);
+    names.retain(|name| *name != "set-protocol");
+    names
+}
+
 fn sorted(mut names: Value) -> Value {
     let list = names.as_array_mut().unwrap();
     list.sort_unstable_by_key(ToString::to_string);
@@ -43,7 +53,10 @@ async fn the_catalog_gets_new_columns_with_the_commit() {
                 {"type": "assert-etag", "etag": etag.to_string()},
             ])
         );
-        assert_eq!(names(updates), ["set-columns", "set-partition-columns"]);
+        assert_eq!(
+            names_for_metadata(updates),
+            ["set-columns", "set-partition-columns"]
+        );
     }
     let opened = server.open("READ").await.unwrap();
     assert_eq!(opened.version(), Some(1));
@@ -86,12 +99,8 @@ async fn the_catalog_gets_properties_and_comment_only_if_they_change() {
     let changes = state.changes();
     let changes: Vec<Vec<&str>> = changes
         .iter()
-        .map(|(_, updates)| names(updates))
+        .map(|(_, updates)| names_for_metadata(updates))
         .filter(|names| names.contains(&"set-columns"))
-        .map(|names| {
-            let of_metadata = names.into_iter().filter(|name| *name != "set-protocol");
-            of_metadata.collect()
-        })
         .collect();
     let columns = ["set-columns", "set-partition-columns"];
     assert_eq!(

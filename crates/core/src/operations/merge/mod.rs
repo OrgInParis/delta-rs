@@ -6949,6 +6949,168 @@ mod tests {
         assert_eq!(metrics.num_target_files_skipped_during_scan, 3);
     }
 
+    /// The rows of the target, as `id value modified`. The first two are in one partition, and the
+    /// last two in the other.
+    const TARGET_ROWS: [&str; 4] = [
+        "A 1 2021-02-01",
+        "B 10 2021-02-01",
+        "C 10 2021-02-02",
+        "D 100 2021-02-02",
+    ];
+
+    async fn target_by_day() -> DeltaTable {
+        let schema = get_arrow_schema(&None);
+        write_data(setup_table(Some(vec!["modified"])).await, &schema).await
+    }
+
+    async fn target_rows(table: &DeltaTable) -> Vec<String> {
+        let ctx = SessionContext::new();
+        let provider = table.table_provider().await.unwrap();
+        let rows = ctx.read_table(provider).unwrap();
+        let text = concat_ws(lit(" "), vec![col("id"), col("value"), col("modified")]);
+        let rows = rows.select([text.alias("row")]).unwrap();
+        let mut texts = Vec::new();
+        for batch in rows.collect().await.unwrap() {
+            let formatter = arrow::util::display::FormatOptions::default();
+            let column =
+                arrow::util::display::ArrayFormatter::try_new(batch.column(0), &formatter).unwrap();
+            texts.extend((0..batch.num_rows()).map(|row| column.value(row).to_string()));
+        }
+        texts.sort_unstable();
+        texts
+    }
+
+    /// A merge by `id` of the rows `(id, value)` of one day. It deletes the rows of that day which
+    /// have no source row. The join predicate does not name the day.
+    fn merge_of_day(
+        table: DeltaTable,
+        day: &'static str,
+        rows: &[(&str, i32)],
+    ) -> super::MergeBuilder {
+        let source = RecordBatch::try_new(
+            get_arrow_schema(&None),
+            vec![
+                Arc::new(arrow::array::StringArray::from_iter_values(
+                    rows.iter().map(|row| row.0),
+                )),
+                Arc::new(arrow::array::Int32Array::from_iter_values(
+                    rows.iter().map(|row| row.1),
+                )),
+                Arc::new(arrow::array::StringArray::from_iter_values(
+                    rows.iter().map(|_| day),
+                )),
+            ],
+        );
+        table
+            .merge(
+                SessionContext::new().read_batch(source.unwrap()).unwrap(),
+                col("target.id").eq(col("source.id")),
+            )
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .when_matched_update(|update| update.update("value", col("source.value")))
+            .unwrap()
+            .when_not_matched_insert(|insert| {
+                insert
+                    .set("id", col("source.id"))
+                    .set("value", col("source.value"))
+                    .set("modified", col("source.modified"))
+            })
+            .unwrap()
+            .when_not_matched_by_source_delete(|delete| {
+                delete.predicate(col("target.modified").eq(lit(day)))
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_merge_reads_only_the_files_in_its_target_filter() {
+        let table = target_by_day().await;
+        assert_eq!(target_rows(&table).await, TARGET_ROWS);
+
+        let (table, metrics) = merge_of_day(table, "2021-02-01", &[("B", 11), ("X", 30)])
+            .with_target_filter(col("target.modified").eq(lit("2021-02-01")))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            target_rows(&table).await,
+            [
+                "B 11 2021-02-01",
+                "C 10 2021-02-02",
+                "D 100 2021-02-02",
+                "X 30 2021-02-01"
+            ]
+        );
+        assert_eq!(metrics.num_target_files_scanned, 1);
+        assert_eq!(metrics.num_target_files_skipped_during_scan, 1);
+        assert_eq!(metrics.num_target_files_removed, 1);
+        assert_eq!(metrics.num_target_rows_deleted, 1);
+        assert_eq!(metrics.num_target_rows_updated, 1);
+        assert_eq!(metrics.num_target_rows_inserted, 1);
+        let commit = table.last_commit().await.unwrap();
+        let parameters = commit.operation_parameters.unwrap();
+        assert_eq!(parameters["predicate"], json!("modified = '2021-02-01'"));
+    }
+
+    /// Both merges start from the same version. The second one finds the commit of the first.
+    #[rstest]
+    #[case::without_a_filter(false)]
+    #[case::with_a_filter_for_each(true)]
+    #[tokio::test]
+    async fn merges_of_two_partitions_do_not_conflict_with_target_filters(
+        #[case] with_filters: bool,
+    ) {
+        let table = target_by_day().await;
+        let first = merge_of_day(table.clone(), "2021-02-01", &[("B", 11), ("X", 30)]);
+        let second = merge_of_day(table, "2021-02-02", &[("C", 12), ("Y", 40)]);
+        let filter = |day: &str| col("target.modified").eq(lit(day));
+        let (first, second) = if with_filters {
+            (
+                first.with_target_filter(filter("2021-02-01")),
+                second.with_target_filter(filter("2021-02-02")),
+            )
+        } else {
+            (first, second)
+        };
+
+        first.await.unwrap();
+        let second = second.await;
+
+        if with_filters {
+            assert_eq!(
+                target_rows(&second.unwrap().0).await,
+                [
+                    "B 11 2021-02-01",
+                    "C 12 2021-02-02",
+                    "X 30 2021-02-01",
+                    "Y 40 2021-02-02"
+                ]
+            );
+        } else {
+            let error = second.unwrap_err().to_string();
+            let conflict = "a concurrent transactions added new data";
+            assert!(error.contains(conflict), "{error}");
+        }
+    }
+
+    #[rstest]
+    #[case::in_a_comparison(
+        col("source.modified").eq(lit("2021-02-01")),
+        "No field named source.modified"
+    )]
+    #[case::alone(
+        col("source.modified"),
+        "the target filter of a merge can only read target columns: source.modified"
+    )]
+    #[tokio::test]
+    async fn a_target_filter_cannot_read_the_source(#[case] filter: Expr, #[case] expected: &str) {
+        let table = target_by_day().await;
+        let merge = merge_of_day(table, "2021-02-01", &[("B", 11)]).with_target_filter(filter);
+        let error = merge.await.unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+
     #[tokio::test]
     async fn test_merge_unconditional_not_matched_by_source_scans_all() {
         // #4535 guard: an unconditional clause can touch any row, so the full scan must remain.
