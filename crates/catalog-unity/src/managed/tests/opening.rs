@@ -97,7 +97,11 @@ async fn the_storage_gets_its_route_but_no_option_of_the_catalog() {
         ("AWS_ALLOW_HTTP", "false"),
     ])
     .unwrap();
-    let vended = HashMap::from([(String::from("AWS_ACCESS_KEY_ID"), String::from("vended"))]);
+    let vended = [
+        ("AWS_ACCESS_KEY_ID", "vended"),
+        ("AWS_SECRET_ACCESS_KEY", "vended-secret"),
+    ];
+    let vended = HashMap::from(vended.map(|(key, value)| (key.to_owned(), value.to_owned())));
     let storage = storage_at("s3://lake/tables/orders", &options, &vended).unwrap();
     let raw = &storage.config().options().raw;
     assert_eq!(raw["AWS_ACCESS_KEY_ID"], "vended");
