@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use deltalake_core::DeltaResult;
 use deltalake_core::kernel::transaction::TransactionError;
-use deltalake_core::kernel::{Metadata, Snapshot, Version};
+use deltalake_core::kernel::{Snapshot, Version};
 use deltalake_core::logstore::object_store::{
     Error as ObjectStoreError, ObjectStoreExt as _, PutMode,
 };
@@ -118,10 +118,46 @@ impl TableCoordinator {
         }
     }
 
-    async fn metadata_at(&self, version: Version) -> DeltaResult<Metadata> {
-        let log_store = self.clone().into_log_store();
-        let snapshot = Snapshot::try_new(log_store.as_ref(), Some(version)).await?;
-        Ok(snapshot.metadata().clone())
+    /// What the catalog must confirm to ratify `version`, or `None` if the table has this version
+    /// already. A commit that changes the table must not overwrite the change of another client,
+    /// so it also names the state that it follows.
+    async fn requirements(
+        &self,
+        version: Version,
+        changes_table: bool,
+    ) -> Result<Option<Vec<DeltaTableRequirement>>, TransactionError> {
+        let mut requirements = vec![self.same_table()];
+        if changes_table {
+            let managed = self.load().await.map_err(commit_failed)?;
+            if version != managed.commits.max_version + 1 {
+                return Ok(None);
+            }
+            requirements.push(DeltaTableRequirement::AssertEtag { etag: managed.etag });
+        }
+        Ok(Some(requirements))
+    }
+
+    /// The updates for the attributes that `commit` changes, as the commit of `version`.
+    async fn table_updates(
+        &self,
+        version: Version,
+        commit: CommitActions<'_>,
+    ) -> Result<Vec<DeltaTableUpdate>, TransactionError> {
+        let mut updates = Vec::new();
+        if let Some(protocol) = commit.protocol {
+            updates.push(DeltaTableUpdate::SetProtocol {
+                protocol: protocol_to_wire(protocol),
+            });
+        }
+        if let Some(metadata) = commit.metadata {
+            let log_store = self.clone().into_log_store();
+            let previous = Snapshot::try_new(log_store.as_ref(), version.checked_sub(1))
+                .await
+                .map_err(commit_failed)?;
+            updates.extend(metadata_updates(previous.metadata(), metadata).map_err(commit_failed)?);
+        }
+        updates.extend(commit.domains);
+        Ok(updates)
     }
 
     /// Write the commit where the catalog can ratify it. No reader sees it before that.
@@ -184,42 +220,27 @@ impl Committer for TableCoordinator {
         };
         let actions = get_actions(version, &bytes).map_err(commit_failed)?;
         let commit = CommitActions::try_new(&actions).map_err(commit_failed)?;
-        let timestamp = commit
-            .commit_info
+        let info = commit.commit_info;
+        let timestamp = info
             .and_then(|info| info.in_commit_timestamp)
             .ok_or_else(|| commit_failed(CatalogManagedError::InCommitTimestampMissing))?;
-        let txn_id = commit.commit_info.and_then(|info| info.txn_id.as_deref());
+        let txn_id = info.and_then(|info| info.txn_id.as_deref());
 
-        let mut requirements = vec![self.same_table()];
-        let mut updates = Vec::new();
-        if commit.changes_table() {
-            let managed = self.load().await.map_err(commit_failed)?;
-            let base = managed.commits.max_version;
-            if version != base + 1 {
-                return Ok(CommitResponse::Conflict { version });
-            }
-            requirements.push(DeltaTableRequirement::AssertEtag { etag: managed.etag });
-            if let Some(protocol) = commit.protocol {
-                updates.push(DeltaTableUpdate::SetProtocol {
-                    protocol: protocol_to_wire(protocol),
-                });
-            }
-            if let Some(metadata) = commit.metadata {
-                let previous = self.metadata_at(base).await.map_err(commit_failed)?;
-                updates.extend(metadata_updates(&previous, metadata).map_err(commit_failed)?);
-            }
-            updates.extend(commit.domains);
-        }
+        let changes_table = commit.changes_table();
+        let Some(requirements) = self.requirements(version, changes_table).await? else {
+            return Ok(CommitResponse::Conflict { version });
+        };
+        let mut updates = self.table_updates(version, commit).await?;
         let staged = self.stage(version, timestamp, bytes).await?;
         updates.push(DeltaTableUpdate::AddCommit {
             commit: staged.clone(),
         });
 
-        let failure = match self.update(requirements.clone(), updates.clone()).await {
-            Ok(()) => return Ok(CommitResponse::Committed),
-            Err(failure) => failure,
-        };
-        let failure = if failure.delta_error_type() == Some(TOO_MANY_UNPUBLISHED_COMMITS) {
+        let mut result = self.update(requirements, updates.clone()).await;
+        if result
+            .as_ref()
+            .is_err_and(|failure| failure.delta_error_type() == Some(TOO_MANY_UNPUBLISHED_COMMITS))
+        {
             warn!(
                 version,
                 "publishing commits, because the catalog accepts no further one"
@@ -227,15 +248,20 @@ impl Committer for TableCoordinator {
             self.publish(&self.storage.object_store(), version.saturating_sub(1))
                 .await
                 .map_err(commit_failed)?;
-            match self.update(requirements, updates).await {
-                Ok(()) => return Ok(CommitResponse::Committed),
-                Err(failure) => failure,
+            // The publication is a change of the table for the catalog, so its etag can be another
+            // one now. If the table has the version already, it can be this commit: the catalog
+            // refuses a repeated request as well.
+            if let Some(requirements) = self.requirements(version, changes_table).await? {
+                result = self.update(requirements, updates).await;
             }
-        } else {
-            failure
-        };
-        self.outcome(version, &staged.file_name, txn_id, failure)
-            .await
+        }
+        match result {
+            Ok(()) => Ok(CommitResponse::Committed),
+            Err(failure) => {
+                self.outcome(version, &staged.file_name, txn_id, failure)
+                    .await
+            }
+        }
     }
 
     async fn abort(

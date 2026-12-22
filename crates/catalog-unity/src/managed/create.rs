@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use deltalake_core::kernel::transaction::PROTOCOL;
 use deltalake_core::kernel::{
-    Action, CommitInfo, Protocol, StructType, TableFeatures, protocol_with_table_features,
+    Action, Protocol, StructType, TableFeatures, protocol_with_table_features,
 };
 use deltalake_core::logstore::StorageConfig;
 use deltalake_core::operations::create::CreateBuilder;
-use deltalake_core::{DeltaResult, DeltaTable, crate_version};
+use deltalake_core::{DeltaResult, DeltaTable};
 
 use super::coordinator::TableCoordinator;
 use super::updates::protocol_to_wire;
@@ -115,14 +115,6 @@ impl UnityCatalog {
         };
         let storage = storage_at(&staging.location, storage_config, vended.options())?;
 
-        let timestamp = chrono::Utc::now().timestamp_millis();
-        let commit_info = CommitInfo {
-            timestamp: Some(timestamp),
-            in_commit_timestamp: Some(timestamp),
-            operation: Some(String::from("CREATE TABLE")),
-            engine_info: Some(format!("delta-rs:{}", crate_version())),
-            ..CommitInfo::default()
-        };
         let mut create = CreateBuilder::new()
             .with_table_name(request.table.table())
             .with_log_store(storage.clone())
@@ -134,11 +126,14 @@ impl UnityCatalog {
                     .map(|(property, value)| (property, Some(value))),
             )
             .with_raise_if_key_not_exists(false)
-            .with_actions([Action::Protocol(protocol), Action::CommitInfo(commit_info)]);
+            .with_actions([Action::Protocol(protocol)]);
         if let Some(comment) = &request.comment {
             create = create.with_comment(comment.clone());
         }
         let created = create.commit_new_table_without_load().await?;
+        let timestamp = created
+            .in_commit_timestamp()
+            .ok_or(CatalogManagedError::InCommitTimestampMissing)?;
 
         let create_request = DeltaCreateTableRequest {
             name: request.table.table().to_owned(),
@@ -187,7 +182,7 @@ impl UnityCatalog {
 }
 
 /// The caller's properties together with those that the catalog requires.
-fn required_properties(
+pub(super) fn required_properties(
     mut properties: HashMap<String, String>,
     required: &HashMap<String, Option<String>>,
 ) -> Result<HashMap<String, String>, CatalogManagedError> {
@@ -223,7 +218,7 @@ fn protocol_from_wire(protocol: &DeltaProtocol) -> DeltaResult<Protocol> {
 
 /// Check that the catalog created the table that this client wrote. Another client can have taken
 /// the name in the meantime.
-fn require_allocation(
+pub(super) fn require_allocation(
     table_id: &str,
     location: &str,
     managed: &ManagedTable,

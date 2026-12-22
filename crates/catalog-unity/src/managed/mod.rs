@@ -110,6 +110,14 @@ pub enum CatalogManagedError {
         /// Version after the gap.
         actual: Version,
     },
+    /// The file of an unpublished commit is named by the version and a UUID.
+    #[error("the unpublished commit {version} has the file name {file_name:?}")]
+    StagedFileName {
+        /// Version of the commit.
+        version: Version,
+        /// Name in the catalog.
+        file_name: String,
+    },
     /// The catalog's unpublished commits do not end at its latest version.
     #[error("the last unpublished commit has version {last}, but the latest version is {latest}")]
     IncompleteCommits {
@@ -252,7 +260,8 @@ impl TryFrom<DeltaLoadTableResponse> for ManagedTable {
     }
 }
 
-/// Order `commits`, and check that they lead to the version `latest` without a gap.
+/// Order `commits`, and check that they lead to the version `latest` without a gap, each with a
+/// file of its own version.
 fn unpublished_commits(
     mut commits: Vec<Commit>,
     latest: i64,
@@ -262,6 +271,12 @@ fn unpublished_commits(
     let mut last = None;
     for commit in &commits {
         let version = version_from_wire("commit", commit.version)?;
+        if !is_staged_commit(version, &commit.file_name) {
+            return Err(CatalogManagedError::StagedFileName {
+                version,
+                file_name: commit.file_name.clone(),
+            });
+        }
         if let Some(previous) = last
             && version != previous + 1
         {
@@ -282,6 +297,14 @@ fn unpublished_commits(
             max_version,
         }),
     }
+}
+
+/// Whether `file_name` has the form of [`staged_commit_file`](crate::catalog_managed) for `version`.
+fn is_staged_commit(version: Version, file_name: &str) -> bool {
+    let name = file_name.rsplit('/').next().unwrap_or(file_name);
+    name.strip_prefix(&format!("{version:020}."))
+        .and_then(|name| name.strip_suffix(".json"))
+        .is_some_and(|identity| Uuid::parse_str(identity).is_ok())
 }
 
 fn require_uuid(identity: &str) -> Result<(), CatalogManagedError> {
