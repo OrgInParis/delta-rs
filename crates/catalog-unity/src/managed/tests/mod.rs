@@ -235,7 +235,7 @@ impl State {
         for requirement in request["requirements"].as_array().unwrap() {
             let holds = match requirement["type"].as_str().unwrap() {
                 "assert-table-uuid" => requirement["uuid"] == *self.table_id,
-                "assert-etag" => requirement["etag"] == self.etag.to_string(),
+                "assert-etag" => requirement["etag"] == json!(self.etag.to_string()),
                 requirement => panic!("unknown requirement {requirement}"),
             };
             if !holds {

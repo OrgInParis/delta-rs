@@ -2088,7 +2088,7 @@ impl std::future::IntoFuture for MergeBuilder {
 
             let parent = this.log_store.clone();
             let (snapshot, metrics) = with_operation(&parent, |log_store| async move {
-                let (mut state, _) = resolve_session_state(
+                let (state, _) = resolve_session_state(
                     this.state.as_deref(),
                     this.session_fallback_policy,
                     || {
