@@ -12,6 +12,8 @@ pub(crate) mod failing_store;
 pub(crate) mod lost_response_store;
 #[cfg(test)]
 pub(crate) mod object_store;
+#[cfg(all(test, feature = "datafusion"))]
+pub(crate) mod other_process;
 #[cfg(test)]
 pub(crate) mod slow_store;
 

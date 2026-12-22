@@ -8,7 +8,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, Result};
-use datafusion::physical_plan::{ExecutionPlan, metrics::MetricValue};
+use datafusion::physical_plan::{
+    ExecutionPlan,
+    metrics::{MetricValue, MetricsSet},
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -54,7 +57,7 @@ impl WriteObservations {
         visit(plan, &mut HashSet::new(), &mut |node| {
             let observation = if let Some(node) = node.downcast_ref::<MetricObserverExec>() {
                 let mut counts = BTreeMap::<String, usize>::new();
-                for metric in node.metrics().expect("native observer metrics").iter() {
+                for metric in node.metrics().iter().flat_map(MetricsSet::iter) {
                     if let MetricValue::Count { name, count } = metric.value() {
                         let total = counts.entry(name.to_string()).or_default();
                         *total = total

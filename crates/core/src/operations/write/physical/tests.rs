@@ -1,0 +1,464 @@
+//! Operations whose files another process writes.
+//!
+//! Each test compares such an operation with the same one in this process, and both with values
+//! that were worked out by hand.
+
+use arrow_array::{Int64Array, StringArray};
+use datafusion::execution::SessionState;
+use datafusion::prelude::{DataFrame, SessionContext, col, lit};
+use rstest::rstest;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::*;
+use crate::delta_datafusion::cdf::scan::DeltaCdfTableProvider;
+use crate::delta_datafusion::create_session;
+use crate::kernel::DataType as DeltaType;
+use crate::logstore::get_actions;
+use crate::protocol::SaveMode;
+use crate::test_utils::other_process::OtherProcess;
+use crate::{DeltaTable, DeltaTableError, TableProperty};
+
+/// A row of the table `orders`: `(id, region, amount)`.
+type Order = (i64, &'static str, Option<i64>);
+
+const FIRST: [Order; 4] = [
+    (1, "north", Some(10)),
+    (2, "north", Some(20)),
+    (3, "south", Some(30)),
+    (4, "south", None),
+];
+const SECOND: [Order; 2] = [(5, "south", Some(50)), (6, "west", Some(60))];
+
+fn batch(orders: &[Order]) -> RecordBatch {
+    RecordBatch::try_from_iter_with_nullable([
+        (
+            "id",
+            Arc::new(Int64Array::from_iter_values(orders.iter().map(|row| row.0)))
+                as Arc<dyn Array>,
+            true,
+        ),
+        (
+            "region",
+            Arc::new(StringArray::from_iter_values(
+                orders.iter().map(|row| row.1),
+            )),
+            true,
+        ),
+        (
+            "amount",
+            Arc::new(Int64Array::from_iter(orders.iter().map(|row| row.2))),
+            true,
+        ),
+    ])
+    .unwrap()
+}
+
+/// The table `orders` with [`FIRST`] in version 1 and [`SECOND`] in version 2.
+async fn orders(change_feed: bool) -> (TempDir, DeltaTable) {
+    let directory = tempfile::tempdir().unwrap();
+    let url = Url::from_directory_path(directory.path().canonicalize().unwrap()).unwrap();
+    let mut table = DeltaTable::try_from_url(url)
+        .await
+        .unwrap()
+        .create()
+        .with_column("id", DeltaType::LONG, true, None)
+        .with_column("region", DeltaType::STRING, true, None)
+        .with_column("amount", DeltaType::LONG, true, None)
+        .with_partition_columns(["region"])
+        .with_configuration_property(
+            TableProperty::EnableChangeDataFeed,
+            Some(change_feed.to_string()),
+        )
+        .await
+        .unwrap();
+    for rows in [batch(&FIRST), batch(&SECOND)] {
+        table = table.write([rows]).await.unwrap();
+    }
+    (directory, table)
+}
+
+/// The rows of `frame` as text, in order.
+async fn rows(frame: DataFrame) -> Vec<String> {
+    let batches = frame.collect().await.unwrap();
+    let mut rows = Vec::new();
+    for batch in batches {
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|column| {
+                arrow_cast::display::ArrayFormatter::try_new(
+                    column,
+                    &arrow_cast::display::FormatOptions::default().with_null("-"),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        for row in 0..batch.num_rows() {
+            let values = columns.iter().map(|column| column.value(row).to_string());
+            rows.push(values.collect::<Vec<_>>().join(" "));
+        }
+    }
+    rows.sort_unstable();
+    rows
+}
+
+/// What an operation left behind.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    /// `id region amount`
+    rows: Vec<String>,
+    /// `_change_type id region amount` of the last version, for a table with a change feed
+    changes: Vec<String>,
+    /// The metrics of the operation without its times
+    metrics: Value,
+    /// The number of files that the last commit removed
+    removed_files: usize,
+}
+
+impl Outcome {
+    async fn of(table: &DeltaTable, mut metrics: Value, change_feed: bool) -> Self {
+        let session = create_session().into_inner();
+        let provider = table.table_provider().await.unwrap();
+        let columns = [col("id"), col("region"), col("amount")];
+        let current = session.read_table(provider).unwrap();
+        let current = rows(current.select(columns.clone()).unwrap()).await;
+        let version = table.version().unwrap();
+        let changes = if change_feed {
+            let feed = table.clone().scan_cdf().with_starting_version(version);
+            let feed = Arc::new(DeltaCdfTableProvider::try_new(feed).unwrap());
+            let columns = [vec![col("_change_type")], columns.to_vec()].concat();
+            rows(session.read_table(feed).unwrap().select(columns).unwrap()).await
+        } else {
+            Vec::new()
+        };
+
+        if let Some(metrics) = metrics.as_object_mut() {
+            metrics.retain(|name, _| !name.ends_with("_ms"));
+        }
+        let entry = table.log_store().read_commit_entry(version).await.unwrap();
+        let actions = get_actions(version, &entry.unwrap()).unwrap();
+        let is_removed_file = |action: &&Action| matches!(action, Action::Remove(_));
+        Self {
+            rows: current,
+            changes,
+            metrics,
+            removed_files: actions.iter().filter(is_removed_file).count(),
+        }
+    }
+}
+
+/// The outcome of `operation` in this process, after a check that another process gives the same.
+async fn outcome(
+    change_feed: bool,
+    operation: impl AsyncFn(DeltaTable, SessionState) -> DeltaResult<(DeltaTable, Value)>,
+) -> Outcome {
+    let (_directory, table) = orders(change_feed).await;
+    let mut session = create_session().state();
+    session
+        .config_mut()
+        .options_mut()
+        .execution
+        .target_partitions = 1;
+    let (table, metrics) = operation(table, session).await.unwrap();
+    let expected = Outcome::of(&table, metrics, change_feed).await;
+
+    let (_directory, table) = orders(change_feed).await;
+    let process = Arc::new(OtherProcess::default());
+    let (table, metrics) = operation(table, process.session(1)).await.unwrap();
+    let actual = Outcome::of(&table, metrics, change_feed).await;
+    let plans = process.plans.lock().unwrap();
+    assert!(!plans.is_empty(), "the other process has written nothing");
+    assert_eq!(actual, expected, "{plans:#?}");
+    expected
+}
+
+fn metrics(value: impl serde::Serialize) -> Value {
+    serde_json::to_value(value).unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_append(#[values(false, true)] change_feed: bool) {
+    let written = outcome(change_feed, async |table, session| {
+        let table = table
+            .write([batch(&[(7, "north", Some(70)), (8, "east", None)])])
+            .with_session_state(Arc::new(session))
+            .await?;
+        Ok((table, Value::Null))
+    })
+    .await;
+    assert_eq!(
+        written.rows,
+        [
+            "1 north 10",
+            "2 north 20",
+            "3 south 30",
+            "4 south -",
+            "5 south 50",
+            "6 west 60",
+            "7 north 70",
+            "8 east -"
+        ]
+    );
+    assert_eq!(written.removed_files, 0);
+    if change_feed {
+        assert_eq!(written.changes, ["insert 7 north 70", "insert 8 east -"]);
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_overwrite_of_some_rows(#[values(false, true)] change_feed: bool) {
+    let written = outcome(change_feed, async |table, session| {
+        let table = table
+            .write([batch(&[(9, "south", Some(90))])])
+            .with_save_mode(SaveMode::Overwrite)
+            .with_replace_where("id >= 4 AND region = 'south'")
+            .with_session_state(Arc::new(session))
+            .await?;
+        Ok((table, Value::Null))
+    })
+    .await;
+    assert_eq!(
+        written.rows,
+        [
+            "1 north 10",
+            "2 north 20",
+            "3 south 30",
+            "6 west 60",
+            "9 south 90"
+        ]
+    );
+    assert_eq!(written.removed_files, 2);
+    if change_feed {
+        assert_eq!(
+            written.changes,
+            ["delete 4 south -", "delete 5 south 50", "insert 9 south 90"]
+        );
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_update(#[values(false, true)] change_feed: bool) {
+    let written = outcome(change_feed, async |table, session| {
+        let (table, report) = table
+            .update()
+            .with_predicate(col("id").lt_eq(lit(2_i64)).or(col("id").eq(lit(6_i64))))
+            .with_update("amount", col("amount") + lit(1_i64))
+            .with_update("region", "CASE WHEN id = 2 THEN 'east' ELSE region END")
+            .with_session_state(Arc::new(session))
+            .await?;
+        Ok((table, metrics(report)))
+    })
+    .await;
+    assert_eq!(
+        written.rows,
+        [
+            "1 north 11",
+            "2 east 21",
+            "3 south 30",
+            "4 south -",
+            "5 south 50",
+            "6 west 61"
+        ]
+    );
+    assert_eq!(
+        written.metrics,
+        json!({"num_added_files": 3, "num_removed_files": 2, "num_updated_rows": 3, "num_copied_rows": 0})
+    );
+    if change_feed {
+        assert_eq!(
+            written.changes,
+            [
+                "update_postimage 1 north 11",
+                "update_postimage 2 east 21",
+                "update_postimage 6 west 61",
+                "update_preimage 1 north 10",
+                "update_preimage 2 north 20",
+                "update_preimage 6 west 60",
+            ]
+        );
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_delete(#[values(false, true)] change_feed: bool) {
+    let written = outcome(change_feed, async |table, session| {
+        let (table, report) = table
+            .delete()
+            .with_predicate("amount IS NULL OR id = 5")
+            .with_session_state(Arc::new(session))
+            .await?;
+        Ok((table, metrics(report)))
+    })
+    .await;
+    assert_eq!(
+        written.rows,
+        ["1 north 10", "2 north 20", "3 south 30", "6 west 60"]
+    );
+    // The file with the rows 3 and 4 is written again without 4. The file of 5 has no other row.
+    for (metric, expected) in [
+        ("num_removed_files", 2),
+        ("num_deleted_rows", 2),
+        ("num_copied_rows", 1),
+    ] {
+        assert_eq!(written.metrics[metric], expected, "{metric}: {written:#?}");
+    }
+    if change_feed {
+        assert_eq!(written.changes, ["delete 4 south -", "delete 5 south 50"]);
+    }
+}
+
+/// The source of the merge tests. The rows match 1, 2 and 4, and 7 is new.
+fn changes() -> DataFrame {
+    let rows = batch(&[
+        (1, "north", Some(100)),
+        (2, "north", None),
+        (4, "south", Some(400)),
+        (7, "west", Some(700)),
+    ]);
+    SessionContext::new().read_batch(rows).unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_merge(#[values(false, true)] change_feed: bool) {
+    let written = outcome(change_feed, async |table, session| {
+        let (table, report) = table
+            .merge(changes(), "target.id = source.id")
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .with_session_state(Arc::new(session))
+            .when_matched_delete(|delete| delete.predicate("source.amount IS NULL"))?
+            .when_matched_update(|update| update.update("amount", "source.amount"))?
+            .when_not_matched_insert(|insert| {
+                insert
+                    .set("id", "source.id")
+                    .set("region", "source.region")
+                    .set("amount", "source.amount")
+            })?
+            .when_not_matched_by_source_delete(|delete| delete.predicate("target.id = 6"))?
+            .await?;
+        Ok((table, metrics(report)))
+    })
+    .await;
+    assert_eq!(
+        written.rows,
+        [
+            "1 north 100",
+            "3 south 30",
+            "4 south 400",
+            "5 south 50",
+            "7 west 700"
+        ]
+    );
+    for (metric, expected) in [
+        ("num_source_rows", 4),
+        ("num_target_rows_inserted", 1),
+        ("num_target_rows_updated", 2),
+        ("num_target_rows_deleted", 2),
+        // 3 is in the file of 4. The file of 5 has no change, so it stays.
+        ("num_target_rows_copied", 1),
+        ("num_output_rows", 4),
+        ("num_target_files_removed", 3),
+    ] {
+        assert_eq!(written.metrics[metric], expected, "{metric}: {written:#?}");
+    }
+    if change_feed {
+        assert_eq!(
+            written.changes,
+            [
+                "delete 2 north 20",
+                "delete 6 west 60",
+                "insert 7 west 700",
+                "update_postimage 1 north 100",
+                "update_postimage 4 south 400",
+                "update_preimage 1 north 10",
+                "update_preimage 4 south -",
+            ]
+        );
+    }
+}
+
+/// The rows of two inputs of one target row are found in different partitions.
+#[tokio::test]
+async fn observations_of_several_partitions_add_up() {
+    let (_directory, table) = orders(false).await;
+    let process = Arc::new(OtherProcess::default());
+    let (table, report) = table
+        .merge(changes(), "target.id = source.id")
+        .with_source_alias("source")
+        .with_target_alias("target")
+        .with_session_state(Arc::new(process.session(4)))
+        .when_matched_update(|update| update.update("amount", lit(0_i64)))
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(report.num_source_rows, 4);
+    assert_eq!(report.num_target_rows_updated, 3);
+    assert_eq!(report.num_target_rows_copied, 1);
+    assert_eq!(report.num_target_files_removed, 2);
+    let outcome = Outcome::of(&table, Value::Null, false).await;
+    assert_eq!(
+        outcome.rows,
+        [
+            "1 north 0",
+            "2 north 0",
+            "3 south 30",
+            "4 south 0",
+            "5 south 50",
+            "6 west 60"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_error_of_the_other_process_keeps_its_type_and_leaves_the_table_unchanged() {
+    let (_directory, table) = orders(false).await;
+    let table = table
+        .add_constraint()
+        .with_constraint("small", "id < 100")
+        .await
+        .unwrap();
+    let version = table.version();
+    let process = Arc::new(OtherProcess::default());
+    let error = table
+        .clone()
+        .write([batch(&[(700, "north", Some(70))])])
+        .with_session_state(Arc::new(process.session(1)))
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("small") && text.contains("700"), "{text}");
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(current) = cause
+        && !matches!(
+            current.downcast_ref(),
+            Some(DeltaTableError::InvalidData { .. })
+        )
+    {
+        cause = current.source();
+    }
+    assert!(cause.is_some(), "{error:?}");
+
+    // Two source rows for one target row.
+    let twice = changes().union(changes()).unwrap();
+    let error = table
+        .clone()
+        .merge(twice, "target.id = source.id")
+        .with_source_alias("source")
+        .with_target_alias("target")
+        .with_session_state(Arc::new(process.session(1)))
+        .when_matched_update(|update| update.update("amount", "source.amount"))
+        .unwrap()
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("multiple source rows"),
+        "{error}"
+    );
+    assert_eq!(table.log_store().get_latest_version(0).await.ok(), version);
+}

@@ -27,6 +27,9 @@ use super::{
 };
 use crate::{DeltaResult, delta_datafusion::ColumnMappingState, kernel::Action};
 
+#[cfg(test)]
+mod tests;
+
 /// Serializable settings, without an object-store handle or credentials.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WriteSinkTransport {
