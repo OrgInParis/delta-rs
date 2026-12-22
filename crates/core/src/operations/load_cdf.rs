@@ -13,6 +13,7 @@
 use crate::DeltaTableError;
 use crate::datafile::ReaderProperties;
 use crate::delta_datafusion::cdf::physical::CdfScanExec;
+use crate::delta_datafusion::engine::AsObjectStoreUrl as _;
 use crate::delta_datafusion::{
     DataFusionMixins, DeltaSessionExt, extract_partition_only_predicate,
 };
@@ -42,7 +43,6 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion_datasource::PartitionedFile;
 use delta_kernel::table_features::ColumnMappingMode;
-use object_store::path::Path;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -94,7 +94,7 @@ impl CdfLoadBuilder {
     /// Create a new [`CdfLoadBuilder`]
     pub(crate) fn new(log_store: LogStoreRef, snapshot: Option<EagerSnapshot>) -> Self {
         let parquet_metadata_cache = Arc::new(CachedParquetFileReaderFactory::new(
-            log_store.object_store(),
+            log_store.root_object_store(),
             Arc::new(DefaultCache::new(METADATA_CACHE_SIZE)),
         ));
         Self {
@@ -521,8 +521,9 @@ impl CdfLoadBuilder {
         groups: ScalarPartitionMap,
     ) -> Arc<dyn ExecutionPlan> {
         let is_empty = groups.is_empty();
+        let store_url = self.log_store.root_url().as_object_store_url();
         let scan = DataSourceExec::from_data_source(
-            FileScanConfigBuilder::new(self.log_store.object_store_url(), Arc::new(source))
+            FileScanConfigBuilder::new(store_url, Arc::new(source))
                 .with_file_groups(groups.into_values().map(FileGroup::from).collect())
                 .build(),
         );
@@ -532,11 +533,7 @@ impl CdfLoadBuilder {
             // downstream sort requirements; a zero-partition leaf does not.
             return Arc::new(EmptyExec::new(scan.schema()));
         }
-        Arc::new(CdfScanExec::new(
-            scan,
-            self.log_store.root_url().clone(),
-            self.log_store.object_store_url(),
-        ))
+        Arc::new(CdfScanExec::new(scan))
     }
 
     async fn create_file_groups<F: FileAction>(
@@ -548,6 +545,7 @@ impl CdfLoadBuilder {
         metrics: &ExecutionPlanMetricsSet,
     ) -> DeltaResult<ScalarPartitionMap> {
         let mut file_groups: ScalarPartitionMap = HashMap::new();
+        let table_root = self.log_store.table_root_url();
 
         for spec in specs {
             let spec_partition_values = create_spec_partition_values(&spec, action_type.as_ref())?;
@@ -560,14 +558,16 @@ impl CdfLoadBuilder {
 
                 let mut new_part_values = spec_partition_values.clone();
                 new_part_values.extend(partition_values);
-                let mut part_file =
-                    partitioned_file(Path::parse(action.path())?, action.size()? as u64)
-                        .with_partition_values(new_part_values.clone());
+                let mut part_file = partitioned_file(
+                    file_location(&table_root, &action.path())?,
+                    action.size()? as u64,
+                )
+                .with_partition_values(new_part_values.clone());
 
                 if let Some(access_plan) = create_file_scan_plan(
                     Arc::clone(&self.log_store.engine()),
                     action,
-                    self.log_store.table_root_url(),
+                    table_root.clone(),
                     Arc::clone(&self.parquet_metadata_cache),
                     metrics,
                 )
@@ -617,7 +617,7 @@ impl CdfLoadBuilder {
         let (cdc, add, remove, pairs) = self
             .determine_files_to_read(&snapshot, partition_pruning.as_ref())
             .await?;
-        session.ensure_log_store_registered(self.log_store.as_ref())?;
+        session.ensure_object_store_registered(self.log_store.as_ref())?;
 
         let schema_fields: Vec<Arc<Field>> = schema
             .fields()

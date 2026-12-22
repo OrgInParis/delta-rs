@@ -1,9 +1,8 @@
 //! The file scans of a change feed, in a form that another process can run.
 //!
 //! DataFusion's file protobuf leaves out `PartitionedFile::extensions`, where a change feed keeps
-//! the rows to read of each file, for example those that a deletion vector removed. The files
-//! are also addressed through a store that belongs to the table, which another process does not
-//! have. [`CdfScanExec`] carries both, and the DataFusion scan inside it does all the reading.
+//! the rows to read of each file, for example those that a deletion vector removed.
+//! [`CdfScanExec`] carries them, and the DataFusion scan inside it does all the reading.
 use std::sync::Arc;
 
 use datafusion::{
@@ -11,11 +10,11 @@ use datafusion::{
         DataFusionError, Result, Statistics, config::ConfigOptions, tree_node::TreeNodeRecursion,
     },
     datasource::physical_plan::parquet::{ParquetAccessPlan, RowGroupAccess},
-    execution::{TaskContext, object_store::ObjectStoreUrl},
+    execution::TaskContext,
     physical_plan::{
-        DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties,
-        SendableRecordBatchStream, metrics::MetricsSet, projection::ProjectionExec,
-        statistics::StatisticsArgs,
+        ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr,
+        PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream, metrics::MetricsSet,
+        projection::ProjectionExec, statistics::StatisticsArgs,
     },
 };
 use datafusion_datasource::{
@@ -28,13 +27,9 @@ use datafusion_proto::{
     },
     protobuf::PhysicalPlanNode,
 };
-use object_store::prefix::PrefixStore;
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use prost::Message;
 use serde::{Deserialize, Serialize};
-use url::Url;
-
-use crate::delta_datafusion::engine::AsObjectStoreUrl;
 
 fn invalid(reason: impl std::fmt::Display) -> DataFusionError {
     DataFusionError::Plan(format!("Delta CDF transport: {reason}"))
@@ -46,34 +41,19 @@ fn invalid(reason: impl std::fmt::Display) -> DataFusionError {
 #[derive(Debug)]
 pub(crate) struct CdfScanExec {
     input: Arc<DataSourceExec>,
-    table_url: Url,
-    /// The store of the table's own directory in this process.
-    store_url: ObjectStoreUrl,
 }
 
 impl CdfScanExec {
-    pub(crate) fn new(
-        input: Arc<DataSourceExec>,
-        table_url: Url,
-        store_url: ObjectStoreUrl,
-    ) -> Self {
-        Self {
-            input,
-            table_url,
-            store_url,
-        }
+    pub(crate) fn new(input: Arc<DataSourceExec>) -> Self {
+        Self { input }
     }
 
-    /// The same scan with `input`, which DataFusion made from the current one.
-    fn with_input(&self, input: &dyn ExecutionPlan) -> Result<Arc<dyn ExecutionPlan>> {
+    /// The scan of `input`, which DataFusion made from the input of another scan.
+    fn of(input: &dyn ExecutionPlan) -> Result<Arc<dyn ExecutionPlan>> {
         let input = input
             .downcast_ref::<DataSourceExec>()
             .ok_or_else(|| invalid("a changed file scan is no data source"))?;
-        Ok(Arc::new(Self::new(
-            Arc::new(input.clone()),
-            self.table_url.clone(),
-            self.store_url.clone(),
-        )))
+        Ok(Arc::new(Self::new(Arc::new(input.clone()))))
     }
 }
 
@@ -106,9 +86,10 @@ impl ExecutionPlan for CdfScanExec {
         vec![]
     }
 
-    fn with_new_children(
+    fn replace_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
+        _options: ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if children.is_empty() {
             Ok(self)
@@ -117,9 +98,19 @@ impl ExecutionPlan for CdfScanExec {
         }
     }
 
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+    }
+
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
         let input = Arc::clone(&self.input).reset_state()?;
-        self.with_input(input.as_ref())
+        Self::of(input.as_ref())
     }
 
     fn repartitioned(
@@ -129,7 +120,7 @@ impl ExecutionPlan for CdfScanExec {
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         self.input
             .repartitioned(target_partitions, config)?
-            .map(|input| self.with_input(input.as_ref()))
+            .map(|input| Self::of(input.as_ref()))
             .transpose()
     }
 
@@ -139,7 +130,7 @@ impl ExecutionPlan for CdfScanExec {
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         self.input
             .try_swapping_with_projection(projection)?
-            .map(|input| self.with_input(input.as_ref()))
+            .map(|input| Self::of(input.as_ref()))
             .transpose()
     }
 
@@ -149,7 +140,7 @@ impl ExecutionPlan for CdfScanExec {
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let input = self.input.with_fetch(limit)?;
-        self.with_input(input.as_ref()).ok()
+        Self::of(input.as_ref()).ok()
     }
 
     fn apply_expressions(
@@ -258,8 +249,6 @@ fn file_scan(input: &DataSourceExec) -> Result<&FileScanConfig> {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct CdfTransport {
-    table_url: Url,
-    store_url: String,
     /// The files of `input` in the order of its groups.
     groups: Vec<Vec<FileRows>>,
     /// The file scan as DataFusion encodes it.
@@ -283,8 +272,6 @@ impl CdfTransport {
             converter,
         )?;
         Ok(Self {
-            table_url: scan.table_url.clone(),
-            store_url: scan.store_url.as_str().to_owned(),
             groups,
             input: input.encode_to_vec(),
         })
@@ -296,8 +283,6 @@ impl CdfTransport {
         converter: &dyn PhysicalProtoConverterExtension,
         codec: &dyn PhysicalExtensionCodec,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let store_url = ObjectStoreUrl::parse(&self.store_url)?;
-        self.ensure_table_store(context, &store_url)?;
         let node = PhysicalPlanNode::decode(self.input.as_slice()).map_err(invalid)?;
         let input = converter
             .proto_to_execution_plan(&node, &PhysicalPlanDecodeContext::new(context, codec))?;
@@ -316,28 +301,349 @@ impl CdfTransport {
                 rows.restore(&mut group[index])?;
             }
         }
-        Ok(Arc::new(CdfScanExec::new(
-            Arc::new(input.clone().with_data_source(Arc::new(config))),
-            self.table_url,
-            store_url,
-        )))
+        Ok(Arc::new(CdfScanExec::new(Arc::new(
+            input.clone().with_data_source(Arc::new(config)),
+        ))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use datafusion::common::assert_batches_sorted_eq;
+    use datafusion::common::tree_node::TreeNode as _;
+    use datafusion::physical_plan::{
+        ExecutionPlanProperties, collect, displayable, empty::EmptyExec,
+        execution_plan::reset_plan_states, union::UnionExec,
+    };
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use datafusion_datasource::{file_groups::FileGroup, memory::MemorySourceConfig};
+    use datafusion_proto::physical_plan::{AsExecutionPlan as _, DefaultPhysicalProtoConverter};
+    use rstest::rstest;
+    use url::Url;
+
+    use crate::delta_datafusion::cdf::scan::DeltaCdfTableProvider;
+    use crate::delta_datafusion::physical_codec::DeltaExecutionCodec;
+    use crate::kernel::Version;
+    use crate::test_utils::other_process::transported;
+
+    /// A table with 300 rows in three row groups. Deletion vectors removed the rows 5, 150 and
+    /// 299 in version 2, and 99, 100 and 200 in version 3.
+    const THREE_ROW_GROUPS: &str = "cdf-table-dv-multi-row-group";
+
+    /// The plan of `sql` over the relation `changes`, the change feed of a fixture.
+    async fn plan(fixture: &str, from: Version, sql: &str) -> Arc<dyn ExecutionPlan> {
+        let path = std::path::Path::new("../test/tests/data").join(fixture);
+        let url = Url::from_directory_path(path.canonicalize().unwrap()).unwrap();
+        let table = crate::open_table(url).await.unwrap();
+        let feed = table.scan_cdf().with_starting_version(from);
+        let provider = DeltaCdfTableProvider::try_new(feed).unwrap();
+        let context = SessionContext::new();
+        context
+            .register_table("changes", Arc::new(provider))
+            .unwrap();
+        let frame = context.sql(sql).await.unwrap();
+        frame.create_physical_plan().await.unwrap()
     }
 
-    /// Register the store of the table's directory in a process that does not have it.
-    ///
-    /// It is a view of the store that the process has for the table's location, so it gives no
-    /// access that the process did not have before.
-    fn ensure_table_store(&self, context: &TaskContext, store_url: &ObjectStoreUrl) -> Result<()> {
-        let runtime = context.runtime_env();
-        if runtime.object_store(store_url).is_ok() {
-            return Ok(());
+    fn text(plan: &Arc<dyn ExecutionPlan>) -> String {
+        displayable(plan.as_ref()).indent(true).to_string()
+    }
+
+    /// The change-feed scans of `plan`, with its inputs.
+    fn scans(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<CdfScanExec>> {
+        let mut scans = Vec::new();
+        plan.apply(|node| {
+            let scan = node.downcast_ref::<CdfScanExec>();
+            scans.extend(scan.map(|scan| Arc::new(CdfScanExec::new(Arc::clone(&scan.input)))));
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        scans
+    }
+
+    async fn run(plan: Arc<dyn ExecutionPlan>) -> Vec<arrow_array::RecordBatch> {
+        collect(plan, SessionContext::new().task_ctx())
+            .await
+            .unwrap()
+    }
+
+    /// The rows of `plan` as text, in order.
+    async fn rows(plan: Arc<dyn ExecutionPlan>) -> Vec<String> {
+        let table = arrow_cast::pretty::pretty_format_batches(&run(plan).await)
+            .unwrap()
+            .to_string();
+        let mut rows: Vec<_> = table.lines().map(str::to_owned).collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    #[tokio::test]
+    async fn another_process_reads_the_rows_that_deletion_vectors_select() {
+        let sql = "SELECT id, _change_type, _commit_version FROM changes";
+        let local = plan(THREE_ROW_GROUPS, 2, sql).await;
+        let context = SessionContext::new();
+
+        let received = transported(Arc::clone(&local), &context).unwrap();
+        // A scheduler encodes a decoded plan again.
+        let received = transported(received, &context).unwrap();
+
+        assert_eq!(text(&received), text(&local));
+        for plan in [local, received] {
+            assert_batches_sorted_eq!(
+                [
+                    "+-----+--------------+-----------------+",
+                    "| id  | _change_type | _commit_version |",
+                    "+-----+--------------+-----------------+",
+                    "| 100 | delete       | 3               |",
+                    "| 150 | delete       | 2               |",
+                    "| 200 | delete       | 3               |",
+                    "| 299 | delete       | 2               |",
+                    "| 5   | delete       | 2               |",
+                    "| 99  | delete       | 3               |",
+                    "+-----+--------------+-----------------+",
+                ],
+                &run(plan).await
+            );
         }
-        let root = runtime.object_store(self.table_url.as_object_store_url())?;
-        let directory = crate::logstore::object_store_path(&self.table_url).map_err(invalid)?;
-        runtime.register_object_store(
-            store_url.as_ref(),
-            Arc::new(PrefixStore::new(root, directory)),
+    }
+
+    #[rstest]
+    #[case::partitions_and_change_files("cdf-table", 0)]
+    #[case::deletion_vectors_and_change_files("cdf-table-with-cdc-and-dvs", 0)]
+    #[tokio::test]
+    async fn another_process_reads_the_same_change_feed(
+        #[case] fixture: &str,
+        #[case] from: Version,
+    ) {
+        for sql in [
+            "SELECT * FROM changes",
+            "SELECT id, _change_type FROM changes WHERE _commit_version > 1 AND id > 2",
+        ] {
+            let local = plan(fixture, from, sql).await;
+            let received = transported(Arc::clone(&local), &SessionContext::new()).unwrap();
+            assert_eq!(text(&received), text(&local));
+            let expected = rows(local).await;
+            assert!(expected.len() > 5, "{expected:#?}");
+            assert_eq!(rows(received).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scan_reads_only_the_columns_and_rows_of_the_query() {
+        let plan = plan(THREE_ROW_GROUPS, 0, "SELECT id FROM changes LIMIT 1").await;
+
+        let scans = scans(&plan);
+        assert!(!scans.is_empty());
+        for scan in scans {
+            let text = text(&(Arc::clone(&scan) as _));
+            assert!(text.starts_with("DeltaCdfScanExec: file_groups="), "{text}");
+            assert!(text.contains("projection=[id], limit=1,"), "{text}");
+            assert_eq!(scan.fetch(), Some(1));
+            assert_eq!(scan.with_fetch(None).unwrap().fetch(), None);
+            assert_eq!(scan.with_fetch(Some(7)).unwrap().fetch(), Some(7));
+        }
+        let received = transported(plan, &SessionContext::new()).unwrap();
+        assert_eq!(run(received).await[0].num_rows(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_parts_of_a_file_keep_its_selected_rows() {
+        let plan = plan(THREE_ROW_GROUPS, 2, "SELECT id FROM changes").await;
+        let mut config = SessionConfig::new();
+        config.options_mut().optimizer.repartition_file_min_size = 0;
+
+        let mut found = Vec::new();
+        for scan in scans(&plan) {
+            let parts = scan.repartitioned(3, config.options()).unwrap().unwrap();
+            assert!(parts.is::<CdfScanExec>());
+            assert_eq!(parts.output_partitioning().partition_count(), 3);
+            let received = transported(parts, &SessionContext::new()).unwrap();
+            found.extend(rows(received).await);
+        }
+
+        found.retain(|line| line.contains(|c: char| c.is_ascii_digit()));
+        assert_eq!(
+            found,
+            [
+                "| 100 |", "| 150 |", "| 200 |", "| 299 |", "| 5   |", "| 99  |"
+            ]
         );
-        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_scan_is_a_leaf_that_shows_what_its_input_knows() {
+        let sql = "SELECT id FROM changes WHERE id > 5";
+        let plan = plan(THREE_ROW_GROUPS, 0, sql).await;
+        let first_run = rows(Arc::clone(&plan)).await;
+
+        let scan = scans(&plan).remove(0);
+        assert_eq!(scan.children().len(), 0);
+        let filters = |node: &dyn ExecutionPlan| {
+            let mut filters = Vec::new();
+            node.apply_expressions(&mut |expression| {
+                filters.push(expression.to_string());
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            filters
+        };
+        assert!(filters(scan.as_ref()).contains(&"id@0 > 5".to_string()));
+        assert_eq!(filters(scan.as_ref()), filters(scan.input.as_ref()));
+        let statistics = |node: &dyn ExecutionPlan| {
+            node.statistics_from_inputs(&[], &StatisticsArgs::new())
+                .unwrap()
+        };
+        assert_eq!(statistics(scan.as_ref()), statistics(scan.input.as_ref()));
+        assert_ne!(statistics(scan.as_ref()), Default::default());
+        assert!(scan.metrics().unwrap().output_rows().unwrap() > 0);
+
+        // The partitions of a scan take its files from one queue, which is empty after a run.
+        let unused = reset_plan_states(Arc::clone(&plan)).unwrap();
+        assert_eq!(text(&unused), text(&plan));
+        assert_eq!(rows(unused).await, first_run);
+
+        let recompute = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
+        let unchanged = Arc::clone(&scan)
+            .replace_children(vec![], recompute)
+            .unwrap();
+        assert!(Arc::ptr_eq(&unchanged, &(Arc::clone(&scan) as _)));
+        let child = Arc::clone(&scan) as _;
+        assert_eq!(
+            scan.replace_children(vec![child], recompute)
+                .unwrap_err()
+                .strip_backtrace(),
+            "Error during planning: Delta CDF transport: a scan has no children"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_kind_of_change_without_files_has_one_empty_partition() {
+        // The table has no change files, and no row was added after version 0.
+        let plan = plan(THREE_ROW_GROUPS, 2, "SELECT * FROM changes").await;
+        let mut union = None;
+        plan.apply(|node| {
+            union = union
+                .take()
+                .or(node.downcast_ref::<UnionExec>().map(|union| {
+                    let inputs = union.inputs().iter();
+                    inputs
+                        .map(|input| {
+                            (
+                                input.name().to_owned(),
+                                input.output_partitioning().partition_count(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        let of = |name: &str, partitions| (name.to_owned(), partitions);
+        assert_eq!(
+            union.unwrap(),
+            [
+                of("EmptyExec", 1),
+                of("EmptyExec", 1),
+                of("DeltaCdfScanExec", 2)
+            ]
+        );
+    }
+
+    #[test]
+    fn row_groups_have_an_exact_form() {
+        let selection = RowSelection::from(vec![
+            RowSelector::select(5),
+            RowSelector::skip(1),
+            RowSelector::select(94),
+        ]);
+        let access = [
+            RowGroupAccess::Skip,
+            RowGroupAccess::Scan,
+            RowGroupAccess::Selection(selection),
+        ];
+        let json = serde_json::to_value(access.each_ref().map(RowGroup::from)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!(["Skip", "Scan", {"Selection": [[5, false], [1, true], [94, false]]}])
+        );
+        let row_groups: Vec<RowGroup> = serde_json::from_value(json).unwrap();
+        let restored: Vec<_> = row_groups.into_iter().map(RowGroupAccess::from).collect();
+        assert_eq!(restored, access);
+    }
+
+    fn capture(scan: &CdfScanExec) -> Result<CdfTransport> {
+        CdfTransport::capture(
+            scan,
+            &DefaultPhysicalProtoConverter {},
+            &DeltaExecutionCodec,
+        )
+    }
+
+    fn encoded(plan: Arc<dyn ExecutionPlan>) -> Vec<u8> {
+        PhysicalPlanNode::try_from_physical_plan(plan, &DeltaExecutionCodec)
+            .unwrap()
+            .encode_to_vec()
+    }
+
+    #[tokio::test]
+    async fn a_changed_payload_is_refused() {
+        let scan = scans(&plan(THREE_ROW_GROUPS, 2, "SELECT id FROM changes").await).remove(0);
+        let empty: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(scan.schema()));
+        let memory = MemorySourceConfig::try_new_exec(&[vec![]], scan.schema(), None).unwrap();
+
+        type Change = Box<dyn Fn(&mut CdfTransport)>;
+        let changes: [(&str, Change); 5] = [
+            (
+                "a file has another path",
+                Box::new(|payload| payload.groups[0][0].path.push('x')),
+            ),
+            (
+                "the number of files in a group has changed",
+                Box::new(|payload| payload.groups[0].clear()),
+            ),
+            (
+                "the number of file groups has changed",
+                Box::new(|payload| payload.groups.truncate(1)),
+            ),
+            (
+                "the file scan is no data source",
+                Box::new(move |payload| payload.input = encoded(Arc::clone(&empty))),
+            ),
+            (
+                "the data source reads no files",
+                Box::new(move |payload| payload.input = encoded(Arc::clone(&memory) as _)),
+            ),
+        ];
+        for (reason, change) in changes {
+            let mut payload = capture(&scan).unwrap();
+            change(&mut payload);
+            let error = payload.restore(
+                &SessionContext::new().task_ctx(),
+                &DefaultPhysicalProtoConverter {},
+                &DeltaExecutionCodec,
+            );
+            assert_eq!(
+                error.unwrap_err().strip_backtrace(),
+                format!("Error during planning: Delta CDF transport: {reason}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_with_an_unknown_extension_is_refused() {
+        let scan = scans(&plan(THREE_ROW_GROUPS, 2, "SELECT id FROM changes").await).remove(0);
+        let mut config = file_scan(&scan.input).unwrap().clone();
+        let file = config.file_groups[0].files()[0].clone();
+        config.file_groups = vec![FileGroup::new(vec![file.with_extension(5_u8)])];
+        let scan = CdfScanExec::new(DataSourceExec::from_data_source(config));
+
+        let error = capture(&scan).err().unwrap();
+
+        assert_eq!(
+            error.strip_backtrace(),
+            "Error during planning: Delta CDF transport: a file has an unknown extension"
+        );
     }
 }

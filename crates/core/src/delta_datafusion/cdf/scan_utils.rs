@@ -5,6 +5,7 @@ use crate::DeltaResult;
 use crate::delta_datafusion::cdf::{CHANGE_TYPE_COL, CdcDataSpec, FileAction, ResolvedPair};
 use crate::delta_datafusion::{get_null_of_arrow_type, to_correct_scalar_value};
 use crate::kernel::Version;
+use crate::logstore::object_store_path;
 use arrow_array::{Array, BooleanArray, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use chrono::{TimeZone, Utc};
@@ -140,11 +141,13 @@ pub async fn extend_groups_with_pairs(
             .map(|part| map_action_to_scalar(&pair.add, part, Arc::clone(&schema)))
             .collect::<DeltaResult<Vec<ScalarValue>>>()?;
 
+        let location = file_location(&table_root, &pair.add.path)?;
         push_pair_selection(
             deletes,
             "delete",
             remove_groups,
             &pair,
+            &location,
             &table_partition_values,
             Arc::clone(&cache),
             metrics,
@@ -155,6 +158,7 @@ pub async fn extend_groups_with_pairs(
             "insert",
             add_groups,
             &pair,
+            &location,
             &table_partition_values,
             Arc::clone(&cache),
             metrics,
@@ -164,11 +168,13 @@ pub async fn extend_groups_with_pairs(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn push_pair_selection(
     selection: roaring::RoaringTreemap,
     change_type: &str,
     groups: &mut HashMap<Vec<ScalarValue>, Vec<PartitionedFile>>,
     pair: &ResolvedPair,
+    location: &Path,
     table_partition_values: &[ScalarValue],
     cache: Arc<CachedParquetFileReaderFactory>,
     metrics: &ExecutionPlanMetricsSet,
@@ -179,7 +185,7 @@ async fn push_pair_selection(
     let access_plan = access_plan_for_selection(
         selection,
         true,
-        &pair.add.path,
+        location.clone(),
         pair.add.size as u64,
         Arc::clone(&cache),
         metrics,
@@ -193,11 +199,20 @@ async fn push_pair_selection(
     ];
     part_values.extend_from_slice(table_partition_values);
 
-    let part_file = partitioned_file(Path::parse(&pair.add.path)?, pair.add.size as u64)
+    let part_file = partitioned_file(location.clone(), pair.add.size as u64)
         .with_partition_values(part_values.clone())
         .with_extension(access_plan);
     groups.entry(part_values).or_default().push(part_file);
     Ok(())
+}
+
+/// The location of a data file in the store of the origin of its table.
+pub fn file_location(table_root: &Url, path: &str) -> DeltaResult<Path> {
+    let directory = object_store_path(table_root)?;
+    Ok(directory
+        .parts()
+        .chain(Path::parse(path)?.parts())
+        .collect())
 }
 
 /// Build a [`PartitionedFile`] from an object store [`Path`].
@@ -438,12 +453,11 @@ fn access_plan_from_treemap(
 async fn access_plan_for_selection(
     selection: roaring::RoaringTreemap,
     keep_marked: bool,
-    file_path_str: &str,
+    file_path: Path,
     file_size: u64,
     cache: Arc<CachedParquetFileReaderFactory>,
     metrics: &ExecutionPlanMetricsSet,
 ) -> DeltaResult<ParquetAccessPlan> {
-    let file_path = Path::parse(file_path_str)?;
     let parquet_metadata = read_parquet_metadata(cache, metrics, file_path, file_size).await?;
     Ok(access_plan_from_treemap(
         &selection,
@@ -469,7 +483,7 @@ pub async fn create_file_scan_plan<F: FileAction>(
             access_plan_for_selection(
                 tree_map,
                 false,
-                &file_action.path(),
+                file_location(&table_root_url, &file_action.path())?,
                 file_action.size()? as u64,
                 cache,
                 metrics,
