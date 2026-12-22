@@ -39,6 +39,33 @@ impl ObjectStoreFactory for S3ObjectStoreFactory {
         url: &Url,
         config: &StorageConfig,
     ) -> DeltaResult<(ObjectStoreRef, Path)> {
+        self.parse_url_opts_with_sdk(url, config, None)
+    }
+}
+
+impl S3ObjectStoreFactory {
+    /// Construct the native S3 backend with an explicitly selected renewable
+    /// AWS credential provider. Reuses the same transport configuration,
+    /// credential cache and S3 conditional-write behavior as ordinary opens.
+    /// No credential values are copied into storage options.
+    pub fn parse_url_with_credentials(
+        &self,
+        url: &Url,
+        config: &StorageConfig,
+        credentials: crate::SharedCredentialsProvider,
+    ) -> DeltaResult<(ObjectStoreRef, Path)> {
+        let sdk = aws_config::SdkConfig::builder()
+            .credentials_provider(credentials)
+            .build();
+        self.parse_url_opts_with_sdk(url, config, Some(sdk))
+    }
+
+    fn parse_url_opts_with_sdk(
+        &self,
+        url: &Url,
+        config: &StorageConfig,
+        sdk: Option<aws_config::SdkConfig>,
+    ) -> DeltaResult<(ObjectStoreRef, Path)> {
         let options = self.with_env_s3(&config.raw);
 
         // All S3-likes should start their builder the same way
@@ -64,7 +91,9 @@ impl ObjectStoreFactory for S3ObjectStoreFactory {
         }
 
         let s3_options = S3StorageOptions::from_map(&options)?;
-        if is_aws(&options) {
+        if let Some(sdk) = sdk {
+            builder = builder.with_credentials(Arc::new(AWSForObjectStore::new(sdk)));
+        } else if is_aws(&options) {
             debug!("Detected AWS S3 Storage options, resolving AWS credentials");
 
             let sdk_config =
@@ -90,19 +119,13 @@ fn aws_storage_handler(
     store: AmazonS3,
     s3_options: &S3StorageOptions,
 ) -> DeltaResult<ObjectStoreRef> {
-    // Nearly all S3 Object stores support conditional put, so we change the default to always returning an S3 Object store
-    // unless explicitly passing a locking provider key or allow_unsafe_rename. Then we will pass it to the old S3StorageBackend.
-    if s3_options.locking_provider.as_deref() == Some("dynamodb") || s3_options.allow_unsafe_rename
-    {
-        let store = S3StorageBackend::try_new(
-            Arc::new(store),
-            Some("dynamodb") == s3_options.locking_provider.as_deref()
-                || s3_options.allow_unsafe_rename,
-        )?;
-        Ok(Arc::new(store))
-    } else {
-        Ok(Arc::new(store))
-    }
+    // Keep native conditional writes. The wrapper resolves only the optional hint's
+    // missing-object ambiguity without widening a prefix-scoped IAM session.
+    Ok(Arc::new(S3StorageBackend::try_new(
+        Arc::new(store),
+        Some("dynamodb") == s3_options.locking_provider.as_deref()
+            || s3_options.allow_unsafe_rename,
+    )?))
 }
 
 // Determine whether this crate is being configured for use with native AWS S3 or an S3-alike
@@ -248,7 +271,15 @@ impl ObjectStore for S3StorageBackend {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> ObjectStoreResult<GetResult> {
-        self.inner.get_opts(location, options).await
+        match self.inner.get_opts(location, options).await {
+            Ok(result) => Ok(result),
+            Err(error) => Err(crate::checkpoint_hint::resolve_denied_hint(
+                location,
+                error,
+                &|prefix| self.inner.list(Some(&prefix)),
+            )
+            .await),
+        }
     }
 
     async fn get_ranges(
