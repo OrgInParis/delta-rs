@@ -557,7 +557,26 @@ mod tests {
         });
     }
 
-    /// The options name other credentials, which must sign nothing.
+    /// The store of the table `s3://bucket/table` on `server`. Its options name credentials that
+    /// differ from the given ones.
+    fn store_with_given_credentials(server: &MockServer) -> ObjectStoreRef {
+        let options = StorageConfig::parse_options([
+            (constants::AWS_ENDPOINT_URL, server.base_url().as_str()),
+            (constants::AWS_REGION, "us-east-1"),
+            (constants::AWS_ALLOW_HTTP, "true"),
+            (constants::AWS_ACCESS_KEY_ID, "other"),
+            (constants::AWS_SECRET_ACCESS_KEY, "other"),
+        ])
+        .unwrap();
+        let credentials = Credentials::new("given", "secret", Some("session".into()), None, "test");
+        let url = Url::parse("s3://bucket/table").unwrap();
+        let (store, prefix) = S3ObjectStoreFactory::default()
+            .parse_url_with_credentials(&url, &options, SharedCredentialsProvider::new(credentials))
+            .unwrap();
+        assert_eq!(prefix, Path::from("table"));
+        store
+    }
+
     #[tokio::test]
     #[serial]
     async fn the_given_credentials_sign_the_requests() {
@@ -570,24 +589,47 @@ mod tests {
                 then.status(200).body("data");
             })
             .await;
-        let options = StorageConfig::parse_options([
-            (constants::AWS_ENDPOINT_URL, server.base_url().as_str()),
-            (constants::AWS_REGION, "us-east-1"),
-            (constants::AWS_ALLOW_HTTP, "true"),
-            (constants::AWS_ACCESS_KEY_ID, "other"),
-            (constants::AWS_SECRET_ACCESS_KEY, "other"),
-        ])
-        .unwrap();
-        let credentials = Credentials::new("given", "secret", Some("session".into()), None, "test");
-        let url = Url::parse("s3://bucket/table").unwrap();
-
-        let (store, prefix) = S3ObjectStoreFactory::default()
-            .parse_url_with_credentials(&url, &options, SharedCredentialsProvider::new(credentials))
-            .unwrap();
-
-        assert_eq!(prefix, Path::from("table"));
-        let file = store.get(&prefix.join("file")).await.unwrap();
+        let store = store_with_given_credentials(&server);
+        let file = store.get(&Path::from("table/file")).await.unwrap();
         assert_eq!(file.bytes().await.unwrap(), "data");
+    }
+
+    /// S3 answers a read of a missing object with "access denied" if a policy limits the listing
+    /// of the bucket to a prefix.
+    #[tokio::test]
+    #[serial]
+    async fn a_refused_checkpoint_hint_that_no_listing_has_is_missing() {
+        let server = MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.path("/bucket").query_param("list-type", "2");
+                then.status(200).body(
+                    "<ListBucketResult><Name>bucket</Name><KeyCount>0</KeyCount>\
+                     <IsTruncated>false</IsTruncated></ListBucketResult>",
+                );
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.path_prefix("/bucket/table/");
+                then.status(403)
+                    .body("<Error><Code>AccessDenied</Code></Error>");
+            })
+            .await;
+        let store = store_with_given_credentials(&server);
+
+        let hint = Path::from("table/_delta_log/_last_checkpoint");
+        let error = store.get(&hint).await.unwrap_err();
+        assert!(
+            matches!(error, ObjectStoreError::NotFound { .. }),
+            "{error:?}"
+        );
+        let commit = Path::from("table/_delta_log/00000000000000000000.json");
+        let error = store.get(&commit).await.unwrap_err();
+        assert!(
+            matches!(error, ObjectStoreError::PermissionDenied { .. }),
+            "{error:?}"
+        );
     }
 
     #[test]
