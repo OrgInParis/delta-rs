@@ -12,6 +12,7 @@
 //! [`ReaderProperties`] is the read-side counterpart: it builds DataFusion's
 //! [`TableParquetOptions`](datafusion::config::TableParquetOptions) for Delta scans.
 
+use std::any::Any;
 use std::fmt::Debug;
 use std::num::NonZeroU64;
 use std::sync::{Arc, LazyLock};
@@ -166,7 +167,7 @@ pub struct FileContext<'a> {
 /// configured properties before the file opens, and
 /// [`DeltaWriterProperties::resolve`] rejects a layer that changes them.
 #[async_trait::async_trait]
-pub trait WriterPropertiesLayer: Send + Sync + Debug {
+pub trait WriterPropertiesLayer: Any + Send + Sync + Debug {
     /// Adjust the properties `file` is written with.
     async fn apply(
         &self,

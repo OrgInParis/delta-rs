@@ -5,6 +5,7 @@ use arrow::datatypes::Schema;
 use arrow_array::RecordBatch;
 use datafusion::catalog::Session;
 use datafusion::common::ToDFSchema;
+use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, col, lit, when};
 use datafusion::physical_expr::expressions::col as physical_col;
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -18,6 +19,7 @@ use futures::StreamExt as _;
 use object_store::path::Path;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+use url::Url;
 
 use crate::DeltaTableError;
 use crate::datafile::DeltaWriterProperties;
@@ -268,37 +270,123 @@ fn max_concurrent_writers() -> usize {
 }
 
 /// Metrics captured from execution
-#[derive(Debug, Default)]
-pub(crate) struct WriteExecutionPlanMetrics {
+#[derive(Debug, Default, Clone)]
+pub struct WriteExecutionPlanMetrics {
+    /// Elapsed time without the time of the slowest writer, which runs at the same time.
     pub scan_time_ms: u64,
+    /// Time of the slowest writer.
     pub write_time_ms: u64,
 }
 
 /// Directory under the table root for change data files.
 const CHANGE_DATA_DIR: &str = "_change_data";
 
-struct WriteSinkConfig {
-    partition_columns: Vec<String>,
-    object_store: ObjectStoreRef,
+/// Where and how one write produces its files, after planning and validation.
+#[derive(Clone)]
+pub struct WriteSinkConfig {
+    pub(super) partition_columns: Vec<String>,
+    pub(super) object_store: ObjectStoreRef,
+    /// The root of `object_store`. Another process finds its own store by this URL, which
+    /// carries no credentials and grants no access.
+    pub(super) store_root: Url,
     /// How the files are encoded, with the table's stats config and format options filled in.
-    props: DeltaWriterProperties,
-    column_mapping: Option<ColumnMappingState>,
+    pub(super) props: DeltaWriterProperties,
+    pub(super) column_mapping: Option<ColumnMappingState>,
+}
+
+impl std::fmt::Debug for WriteSinkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteSinkConfig")
+            .field("partition_columns", &self.partition_columns)
+            .field("store_root", &self.store_root.as_str())
+            .field("target_file_size", &self.props.target_file_size())
+            .field("column_mapping", &self.column_mapping.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl WriteSinkConfig {
     fn try_new(
         table_config: &TableConfiguration,
-        object_store: ObjectStoreRef,
+        log_store: &dyn LogStore,
         props: DeltaWriterProperties,
     ) -> DeltaResult<Self> {
         Ok(Self {
             partition_columns: table_config.metadata().partition_columns().to_vec(),
-            object_store,
+            object_store: log_store.object_store(),
+            store_root: log_store.write_root_url(),
             props: props
                 .apply_table_stats(table_config)
                 .apply_table_format(table_config)?,
             column_mapping: ColumnMappingState::from_table_config(table_config),
         })
+    }
+}
+
+/// Produces the files of a write in place of this process. An operation calls it after it has
+/// added its validation to the plan and before it builds its commit.
+///
+/// An implementation must return the file actions of accepted work only, and it must bring the
+/// observations of the plan's operators back into `plan`
+/// ([`WriteObservations`](crate::delta_datafusion::write_observations::WriteObservations)),
+/// because the operation reads its metrics there.
+#[async_trait::async_trait]
+pub trait WriteExecutor: std::fmt::Debug + Send + Sync {
+    /// Write the rows of `plan` and return the actions for the files.
+    async fn execute(
+        &self,
+        session: &dyn Session,
+        plan: Arc<dyn ExecutionPlan>,
+        config: WriteSinkConfig,
+        contains_cdc: bool,
+    ) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)>;
+}
+
+/// The session extension that installs a [`WriteExecutor`].
+#[derive(Debug, Clone)]
+pub struct WriteExecution(pub Arc<dyn WriteExecutor>);
+
+/// Write with the session's [`WriteExecutor`], or in this process if it has none.
+async fn execute_write(
+    session: &dyn Session,
+    plan: Arc<dyn ExecutionPlan>,
+    config: WriteSinkConfig,
+    contains_cdc: bool,
+) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)> {
+    match session.config().get_extension::<WriteExecution>() {
+        Some(execution) => {
+            execution
+                .0
+                .execute(session, plan, config, contains_cdc)
+                .await
+        }
+        None => execute_write_locally(session, plan, config, contains_cdc).await,
+    }
+}
+
+/// Write all partitions of an already validated plan in this process, whether or not the
+/// session has a [`WriteExecutor`].
+pub async fn execute_write_locally(
+    session: &dyn Session,
+    plan: Arc<dyn ExecutionPlan>,
+    config: WriteSinkConfig,
+    contains_cdc: bool,
+) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)> {
+    write_partitions(session.task_ctx(), plan, None, config, contains_cdc).await
+}
+
+/// Write `partition` of an already validated plan, or all partitions if it is `None`.
+pub(super) async fn write_partitions(
+    context: Arc<TaskContext>,
+    plan: Arc<dyn ExecutionPlan>,
+    partition: Option<usize>,
+    config: WriteSinkConfig,
+    contains_cdc: bool,
+) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)> {
+    if contains_cdc {
+        write_cdc_plan(context, plan, partition, config).await
+    } else {
+        write_data_plan(context, plan, partition, config).await
     }
 }
 
@@ -382,7 +470,7 @@ pub(crate) async fn write_execution_plan_v2(
     table_config: &TableConfiguration,
     session: &dyn Session,
     plan: Arc<dyn ExecutionPlan>,
-    object_store: ObjectStoreRef,
+    log_store: &dyn LogStore,
     props: DeltaWriterProperties,
     predicate: Option<Expr>,
     contains_cdc: bool,
@@ -396,13 +484,8 @@ pub(crate) async fn write_execution_plan_v2(
         contains_cdc,
         insert_marker_column.as_deref(),
     )?;
-    let sink_config = WriteSinkConfig::try_new(table_config, object_store, props)?;
-
-    if !contains_cdc {
-        write_data_plan(session, plan, sink_config).await
-    } else {
-        write_cdc_plan(session, plan, sink_config).await
-    }
+    let sink_config = WriteSinkConfig::try_new(table_config, log_store, props)?;
+    execute_write(session, plan, sink_config, contains_cdc).await
 }
 
 fn drop_internal_column(
@@ -436,13 +519,8 @@ pub(crate) async fn write_exec_plan(
     write_as_cdc: bool,
     props: DeltaWriterProperties,
 ) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)> {
-    let sink_config = WriteSinkConfig::try_new(table_config, log_store.object_store(), props)?;
-
-    if write_as_cdc {
-        write_cdc_plan(session, exec, sink_config).await
-    } else {
-        write_data_plan(session, exec, sink_config).await
-    }
+    let sink_config = WriteSinkConfig::try_new(table_config, log_store, props)?;
+    execute_write(session, exec, sink_config, write_as_cdc).await
 }
 
 fn is_writer_task_closed_error(err: &DeltaTableError) -> bool {
@@ -671,14 +749,14 @@ pub(crate) async fn write_streams_with_capacity(
     ))
 }
 
-/// Hash repartitions the plan by partition columns so each stream
-/// writes to disjoint Delta partitions.
-/// The output partition count is capped by `DELTARS_MAX_CONCURRENT_WRITERS`
-/// Returns the plan unchanged if there is only a single stream.
-fn repartition_by_partition_columns(
-    plan: Arc<dyn ExecutionPlan>,
-    partition_columns: &[String],
-) -> DeltaResult<Arc<dyn ExecutionPlan>> {
+/// Spread the rows of `plan` evenly over at most `DELTARS_MAX_CONCURRENT_WRITERS` streams,
+/// each with its own writer. A plan with a single stream is returned unchanged.
+///
+/// The rows are not hashed by the table's partition columns. Any writer can take any mix of
+/// partition values, because [`DeltaWriter`] splits each batch by value. A hash would send all
+/// rows of one value to one writer, so a table with two values would keep two writers busy, no
+/// matter how many streams there are. The price is that every stream can write a file per value.
+fn repartition_for_writers(plan: Arc<dyn ExecutionPlan>) -> DeltaResult<Arc<dyn ExecutionPlan>> {
     let original_count = plan.output_partitioning().partition_count();
 
     if original_count <= 1 {
@@ -686,56 +764,46 @@ fn repartition_by_partition_columns(
     }
 
     let num_partitions = original_count.min(max_concurrent_writers());
-
-    let schema = plan.schema();
-    let hash_exprs = partition_columns
-        .iter()
-        .map(|name| physical_col(name, &schema).map(|e| e as _))
-        .collect::<Result<Vec<_>, _>>()?;
     Ok(Arc::new(RepartitionExec::try_new(
         plan,
-        Partitioning::Hash(hash_exprs, num_partitions),
+        Partitioning::RoundRobinBatch(num_partitions),
     )?))
 }
 
-async fn write_data_plan(
-    session: &dyn Session,
+/// One stream per writer: the single `partition` that this process was given, or all rows of
+/// `plan`, spread evenly.
+fn writer_streams(
+    context: Arc<TaskContext>,
     plan: Arc<dyn ExecutionPlan>,
+    partition: Option<usize>,
+) -> DeltaResult<Vec<SendableRecordBatchStream>> {
+    Ok(match partition {
+        Some(partition) => vec![plan.execute(partition, context)?],
+        None => execute_stream_partitioned(repartition_for_writers(plan)?, context)?,
+    })
+}
+
+async fn write_data_plan(
+    context: Arc<TaskContext>,
+    plan: Arc<dyn ExecutionPlan>,
+    partition: Option<usize>,
     sink_config: WriteSinkConfig,
 ) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)> {
     let WriteSinkConfig {
         partition_columns,
         object_store,
+        store_root: _,
         props,
         column_mapping,
     } = sink_config;
     let (plan, partition_columns, random_prefix_length) =
         apply_column_mapping_to_plan(plan, partition_columns, &column_mapping)?;
-    let config = WriterConfig::new(plan.schema().clone(), partition_columns.clone(), props)
+    let config = WriterConfig::new(plan.schema().clone(), partition_columns, props)
         .with_random_prefix_length(random_prefix_length);
 
-    // For unpartitioned writes, centralize writer behavior through write_streams.
-    if partition_columns.is_empty() {
-        let partition_streams = execute_stream_partitioned(plan, session.task_ctx())?;
-        let scan_start = std::time::Instant::now();
-        let (adds, stream_metrics) = write_streams(partition_streams, object_store, config).await?;
-
-        let scan_time_ms = scan_start
-            .elapsed()
-            .as_millis()
-            .saturating_sub(stream_metrics.write_time_ms as u128) as u64;
-
-        let metrics = WriteExecutionPlanMetrics {
-            scan_time_ms,
-            write_time_ms: stream_metrics.write_time_ms,
-        };
-
-        let actions = adds.into_iter().map(Action::Add).collect::<Vec<_>>();
-        return Ok((actions, metrics));
-    }
-
-    let plan = repartition_by_partition_columns(plan, &partition_columns)?;
-    let partition_streams = execute_stream_partitioned(plan, session.task_ctx())?;
+    // Also an unpartitioned table is written by one writer per stream. A single writer for all
+    // streams would limit the whole write to what its slowest column encodes.
+    let partition_streams = writer_streams(context, plan, partition)?;
     let scan_start = std::time::Instant::now();
 
     // Split the global in-flight batch budget across the concurrent per-partition
@@ -749,9 +817,9 @@ async fn write_data_plan(
         let store = object_store.clone();
         let config = config.clone();
         join_set.spawn(async move {
-            // Each partition drains through the same producer/consumer writer as
-            // the unpartitioned path, so scan and parquet encode+upload overlap
-            // within the partition (and across partitions via the JoinSet).
+            // Each partition drains through its own producer/consumer writer, so scan
+            // and parquet encode+upload overlap within the partition (and across
+            // partitions via the JoinSet).
             let (adds, metrics) =
                 write_streams_with_capacity(vec![stream], store, config, per_partition_capacity)
                     .await?;
@@ -852,13 +920,15 @@ fn split_cdc_batch(batch: &RecordBatch) -> DeltaResult<(RecordBatch, RecordBatch
 }
 
 async fn write_cdc_plan(
-    session: &dyn Session,
+    context: Arc<TaskContext>,
     plan: Arc<dyn ExecutionPlan>,
+    partition: Option<usize>,
     sink_config: WriteSinkConfig,
 ) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)> {
     let WriteSinkConfig {
         partition_columns,
         object_store,
+        store_root: _,
         props,
         column_mapping,
     } = sink_config;
@@ -927,7 +997,10 @@ async fn write_cdc_plan(
             Ok::<(Vec<Add>, u64), DeltaTableError>((adds, total_write_ms))
         });
 
-        let partition_streams = execute_stream_partitioned(plan, session.task_ctx())?;
+        let partition_streams = match partition {
+            Some(partition) => vec![plan.execute(partition, context)?],
+            None => execute_stream_partitioned(plan, context)?,
+        };
         let mut worker_handles = Vec::with_capacity(partition_streams.len());
         let scan_start = std::time::Instant::now();
 
@@ -1011,8 +1084,7 @@ async fn write_cdc_plan(
         return Ok((actions, metrics));
     }
 
-    let plan = repartition_by_partition_columns(plan, &partition_columns)?;
-    let partition_streams = execute_stream_partitioned(plan, session.task_ctx())?;
+    let partition_streams = writer_streams(context, plan, partition)?;
     let scan_start = std::time::Instant::now();
     let mut join_set = JoinSet::new();
 

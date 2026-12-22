@@ -5,6 +5,7 @@ use parquet::file::properties::{
     CdcOptions, DEFAULT_CDC_MAX_CHUNK_SIZE, DEFAULT_CDC_MIN_CHUNK_SIZE, DEFAULT_CDC_NORM_LEVEL,
     WriterProperties, WriterPropertiesBuilder,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::datafile::properties::{FileContext, WriterPropertiesLayer};
 use crate::errors::{DeltaResult, DeltaTableError};
@@ -39,8 +40,17 @@ pub(crate) fn validate_format_options(format_options: &HashMap<String, String>) 
 
 /// The content-defined chunking a table's `Metadata.format.options` enable, set on every
 /// data file the table is written with.
-#[derive(Debug)]
-pub(crate) struct ContentDefinedChunking(CdcOptions);
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ContentDefinedChunking(#[serde(with = "CdcOptionsDef")] pub(crate) CdcOptions);
+
+/// The serde form of parquet's [`CdcOptions`].
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "CdcOptions")]
+struct CdcOptionsDef {
+    min_chunk_size: usize,
+    max_chunk_size: usize,
+    norm_level: i32,
+}
 
 impl ContentDefinedChunking {
     /// The chunking `format_options` enable, or `None` when they do not. Invalid settings are

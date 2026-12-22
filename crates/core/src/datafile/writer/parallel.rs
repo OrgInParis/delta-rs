@@ -91,6 +91,18 @@ impl ArrowWriterOptions {
         self.enable_parallel_encoding
     }
 
+    // Only the DataFusion write paths call this.
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn skip_arrow_metadata(&self) -> bool {
+        self.skip_arrow_metadata_hint
+    }
+
+    // Only the DataFusion write paths call this.
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn page_store_factory(&self) -> Option<&Arc<dyn PageStoreFactory>> {
+        self.page_store_factory.as_ref()
+    }
+
     /// The same settings as parquet's own options, for `AsyncArrowWriter`.
     pub(crate) fn to_parquet_options(
         &self,
