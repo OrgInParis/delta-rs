@@ -117,3 +117,13 @@ fn the_field_of_a_column_is_no_field_of_a_cast(
     let expected = BooleanArray::from(expected.to_vec());
     assert_eq!(value.as_ref(), &expected as &dyn Array);
 }
+
+/// The statistics of a row group can only decide about the column itself.
+#[test]
+fn a_column_of_an_unchanged_type_gets_no_cast() {
+    let table = schema(vec![long("id"), struct_of("person", vec![long("age")])]);
+    let file = schema(vec![long("id"), struct_of("person", vec![text("name")])]);
+    let adapter = AbsentFieldsAdapter::try_new(table, file).unwrap();
+    let adapted = adapter.rewrite(column("id", 0)).unwrap();
+    assert_eq!(adapted.to_string(), "id@0");
+}

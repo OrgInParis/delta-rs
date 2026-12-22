@@ -3708,6 +3708,8 @@ mod tests {
             std::fs::rename(&path, path.with_extension("kept"))?;
             std::fs::write(&path, "not a commit")?;
         }
+        snapshot.update(store.as_ref(), None).await?;
+        assert_eq!(snapshot.version(), 2);
         let size = content.len() as u64;
         answer(3, vec![LogPath::staged_commit(url, staged, 3, size)?]);
         store.catalog_requests.store(0, Ordering::SeqCst);

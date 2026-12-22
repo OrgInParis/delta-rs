@@ -42,6 +42,7 @@ const WRITER_TASK_CLOSED_UNEXPECTEDLY_MSG: &str = "Writer task closed unexpected
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::num::NonZeroU64;
     use std::pin::Pin;
     use std::sync::{
@@ -51,20 +52,25 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
 
+    use arrow_array::cast::AsArray as _;
+    use arrow_array::types::Int64Type;
     use arrow_array::{Int64Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use datafusion::catalog::memory::MemorySourceConfig;
     use datafusion::common::Result as DataFusionResult;
     use datafusion::error::DataFusionError;
     use datafusion::physical_plan::{RecordBatchStream, stream::RecordBatchStreamAdapter};
-    use futures::{Stream, stream};
+    use datafusion::prelude::SessionContext;
+    use futures::{Stream, TryStreamExt as _, stream};
     use object_store::memory::InMemory;
     use rstest::rstest;
 
     use crate::datafile::writer::test_utils::test_props;
 
     use super::{
-        ObjectStoreRef, SendableRecordBatchStream, WriterConfig, parse_positive_usize,
-        write_streams,
+        ObjectStoreRef, SendableRecordBatchStream, WriterConfig, max_concurrent_writers,
+        parse_positive_usize, queued_batches, write_streams, writer_batch_concurrency,
+        writer_lanes,
     };
 
     #[rstest]
@@ -79,6 +85,51 @@ mod tests {
         #[case] expected: usize,
     ) {
         assert_eq!(parse_positive_usize(raw, 7), expected);
+    }
+
+    #[test]
+    fn all_inputs_together_hold_the_batches_of_one_budget() {
+        let budget = writer_batch_concurrency();
+        assert_eq!(queued_batches(1), budget);
+        for inputs in 1..=budget {
+            let queued = queued_batches(inputs);
+            assert!(queued * inputs <= budget && (queued + 1) * inputs > budget);
+        }
+    }
+
+    /// Two partitions of a plan each have the same eight values.
+    #[rstest]
+    #[case::values_of_a_partitioned_table(&["id"], None, 2)]
+    #[case::table_without_partition_columns(&[], None, 1)]
+    #[case::partition_of_this_process(&["id"], Some(1), 1)]
+    #[tokio::test]
+    async fn each_value_of_the_partition_columns_goes_to_one_input(
+        #[case] partition_columns: &[&str],
+        #[case] partition: Option<usize>,
+        #[case] inputs: usize,
+    ) {
+        let ids = Arc::new(Int64Array::from_iter_values(0..8)) as _;
+        let rows = RecordBatch::try_from_iter([("id", ids)]).unwrap();
+        let partitions = [vec![rows.clone()], vec![rows.clone()]];
+        let plan = MemorySourceConfig::try_new_exec(&partitions, rows.schema(), None).unwrap();
+        let partition_columns: Vec<_> = partition_columns.iter().map(ToString::to_string).collect();
+        let context = SessionContext::new().task_ctx();
+
+        let mut lanes = writer_lanes(context, plan, partition, &partition_columns, None).unwrap();
+
+        assert_eq!(lanes.input_count(), inputs.min(max_concurrent_writers()));
+        let mut found = Vec::new();
+        while let Some(lane) = lanes.next().await.unwrap() {
+            let batches: Vec<RecordBatch> = lane.try_collect().await.unwrap();
+            let ids = batches.iter().flat_map(|batch| {
+                let ids = batch.column(0).as_primitive::<Int64Type>();
+                ids.values().to_vec()
+            });
+            let ids: BTreeSet<_> = ids.collect();
+            found.extend(ids);
+        }
+        found.sort_unstable();
+        assert_eq!(found, (0..8).collect::<Vec<_>>());
     }
 
     fn write_streams_schema() -> Arc<ArrowSchema> {
@@ -787,10 +838,14 @@ fn writer_lanes(
         lanes,
         bytes_per_lane: target_file_size
             .map(|size| usize::try_from(size.get()).unwrap_or(usize::MAX)),
-        // All inputs together hold the batches of one budget.
-        queued_batches: writer_batch_concurrency() / inputs.len().max(1),
+        queued_batches: queued_batches(inputs.len()),
     };
     Ok(WriterLanes::new(inputs, limits))
+}
+
+/// The batches that wait for the writers of one input. All `inputs` share one budget.
+fn queued_batches(inputs: usize) -> usize {
+    writer_batch_concurrency() / inputs.max(1)
 }
 
 /// Write each lane with `write`, which returns the actions for its files and its time in

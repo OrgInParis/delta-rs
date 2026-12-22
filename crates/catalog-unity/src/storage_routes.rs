@@ -223,6 +223,9 @@ mod tests {
             root("gs://tenant/a/file"),
             Err(StorageRouteError::Root)
         ));
+        let route_by_path = route("s3://tenant/a");
+        assert!(!route_by_path.virtual_hosted());
+        assert_eq!(route_by_path.options()["AWS_S3_ADDRESSING_STYLE"], "path");
         for overlapping in ["s3://tenant/a", "s3://tenant/a/b", "s3://tenant/b"] {
             assert!(
                 matches!(

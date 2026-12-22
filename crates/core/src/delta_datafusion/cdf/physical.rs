@@ -510,9 +510,11 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&unchanged, &(Arc::clone(&scan) as _)));
         let child: Arc<dyn ExecutionPlan> = Arc::clone(&scan) as _;
+        #[expect(deprecated, reason = "the method is still required")]
+        let deprecated = Arc::clone(&scan).with_new_children(vec![Arc::clone(&child)]);
         for error in [
             Arc::clone(&scan).replace_children(vec![Arc::clone(&child)], recompute),
-            Arc::clone(&scan).with_new_children(vec![Arc::clone(&child)]),
+            deprecated,
         ] {
             assert_eq!(
                 error.unwrap_err().strip_backtrace(),

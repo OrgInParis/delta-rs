@@ -486,6 +486,21 @@ fn write_of(
     (input, config)
 }
 
+/// The text of a plan can reach a log, so it must not have the options of the store.
+#[test]
+fn the_text_of_a_write_names_its_target_and_not_its_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, config) = write_of(&directory, &[], &["id"]);
+    let (root, size) = (config.store_root.as_str(), config.props.target_file_size());
+    assert_eq!(
+        format!("{config:?}"),
+        format!(
+            "WriteSinkConfig {{ partition_columns: [\"id\"], store_root: {root:?}, \
+             target_file_size: {size:?}, column_mapping: false, .. }}"
+        )
+    );
+}
+
 /// The batches that `partition` of a distributed write returns in a new session.
 async fn results(write: &DeltaWriteExec, partition: usize) -> Result<Vec<RecordBatch>> {
     write
@@ -550,6 +565,7 @@ async fn each_partition_writes_its_own_rows() {
     assert_eq!(written, [1, 0, 3]);
 
     let (other, _) = write_of(&directory, &[vec![batch(&SECOND)]], &[]);
+    #[expect(deprecated, reason = "the method is still required")]
     let other = Arc::clone(&write).with_new_children(vec![other]).unwrap();
     assert_eq!(other.name(), "DeltaWriteExec");
     let text = displayable(other.as_ref()).indent(false).to_string();

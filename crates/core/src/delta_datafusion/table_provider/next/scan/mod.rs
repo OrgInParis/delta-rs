@@ -1256,7 +1256,7 @@ mod tests {
     use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
     use datafusion::{
         error::DataFusionError,
-        physical_plan::collect,
+        physical_plan::{collect, displayable},
         prelude::{SessionConfig, SessionContext, col, lit},
     };
     use delta_kernel::FileMeta;
@@ -1265,7 +1265,7 @@ mod tests {
     use url::Url;
 
     use crate::{
-        assert_batches_sorted_eq,
+        DeltaTable, assert_batches_sorted_eq,
         delta_datafusion::{
             DeltaScanConfig, MissingSelectedFilePolicy,
             engine::DataFusionEngine,
@@ -1291,6 +1291,37 @@ mod tests {
         assert_eq!(partitions(false, false), 4);
         assert_eq!(partitions(true, true), 4);
         assert_eq!(partitions(true, false), 4);
+    }
+
+    /// An executor that isolates partitions would run a `CoalescePartitionsExec` as another stage.
+    #[tokio::test]
+    async fn isolated_partitions_need_no_coalescing_below_a_scan_with_positions() -> TestResult {
+        let mut table = DeltaTable::new_in_memory();
+        for id in 0..2 {
+            let ids = Arc::new(Int32Array::from(vec![id])) as _;
+            let rows = RecordBatch::try_from_iter([("id", ids)])?;
+            table = table.write([rows]).await?;
+        }
+        for work_stealing in [true, false] {
+            for provider in [
+                table.table_provider().with_row_index_column("position"),
+                table.table_provider().with_row_offset_column("position"),
+            ] {
+                let mut config = SessionConfig::new().with_target_partitions(4);
+                let execution = &mut config.options_mut().execution;
+                execution.enable_file_stream_work_stealing = work_stealing;
+                let context = SessionContext::new_with_config(config);
+                let plan = context.read_table(provider.await?)?;
+                let plan = plan.create_physical_plan().await?;
+                let text = displayable(plan.as_ref()).indent(false).to_string();
+                assert_eq!(
+                    text.contains("CoalescePartitionsExec"),
+                    work_stealing,
+                    "{text}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

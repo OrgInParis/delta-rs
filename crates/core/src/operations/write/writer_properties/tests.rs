@@ -279,6 +279,12 @@ fn settings_that_nobody_chose_stay_open() {
     });
     assert_eq!(settings, open);
     assert_eq!(capture(&restore(&settings).unwrap()), open);
+
+    let defaults = DeltaWriterProperties::default().with_arrow_options(ArrowWriterOptions::new());
+    assert_eq!(
+        capture(&defaults)["arrow"],
+        json!({"skip_arrow_metadata": false, "parallel_encoding": true})
+    );
 }
 
 #[rstest]

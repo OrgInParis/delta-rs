@@ -285,3 +285,48 @@ impl SchemaProvider for UnitySchemaProvider {
         self.table_names.contains(&name.to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use httpmock::MockServer;
+    use serde_json::json;
+
+    use super::*;
+    use crate::UnityCatalogBuilder;
+
+    #[tokio::test]
+    async fn the_catalogs_have_the_schemas_and_tables_of_the_server() {
+        let server = MockServer::start_async().await;
+        let schema = json!({"name": "x", "catalog_name": "main", "full_name": "main.x"});
+        let tables = json!([
+            {"full_name": "main.x.a", "table_type": "MANAGED"},
+            {"full_name": "main.x.v", "table_type": "VIEW"}
+        ]);
+        for (list, body) in [
+            ("catalogs", json!({"catalogs": [{"name": "main"}]})),
+            ("schemas", json!({"schemas": [schema]})),
+            ("table-summaries", json!({"tables": tables})),
+        ] {
+            server
+                .mock_async(|when, then| {
+                    when.path(format!("/api/2.1/unity-catalog/{list}"));
+                    then.status(200).json_body(body);
+                })
+                .await;
+        }
+        let client = UnityCatalogBuilder::builder()
+            .workspace_url(server.base_url())
+            .bearer_token("test_token")
+            .allow_http_url(true)
+            .build()
+            .build()
+            .unwrap();
+
+        let catalogs = UnityCatalogList::try_new(Arc::new(client)).await.unwrap();
+
+        assert_eq!(catalogs.catalog_names(), ["main"]);
+        let catalog = catalogs.catalog("main").unwrap();
+        assert_eq!(catalog.schema_names(), ["x"]);
+        assert_eq!(catalog.schema("x").unwrap().table_names(), ["a"]);
+    }
+}

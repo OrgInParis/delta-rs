@@ -1,5 +1,7 @@
 //! What becomes of a commit.
 
+use crate::catalog_managed::CommitCoordinator as _;
+
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -44,6 +46,13 @@ async fn a_table_opened_for_reading_cannot_commit() {
         chain(&error)
     );
     assert_eq!(server.state().count(UPDATE), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_coordinator_names_its_table() {
+    let (server, _) = Server::with_table().await;
+    let coordinator = server.coordinator(DeltaCredentialOperation::Read).await;
+    assert_eq!(coordinator.table_uuid(), server.state().table_id);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

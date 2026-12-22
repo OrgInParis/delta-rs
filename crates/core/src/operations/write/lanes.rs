@@ -69,6 +69,11 @@ impl WriterLanes {
         }
         Ok(None)
     }
+
+    #[cfg(test)]
+    pub(super) fn input_count(&self) -> usize {
+        self.inputs.len()
+    }
 }
 
 /// Hand the batches of `input` to its lanes, and open them.

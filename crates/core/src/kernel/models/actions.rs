@@ -1489,6 +1489,50 @@ mod tests {
     use crate::kernel::PrimitiveType;
 
     #[test]
+    fn a_protocol_keeps_its_features_and_gets_further_ones() {
+        let protocol =
+            |value: serde_json::Value| serde_json::from_value::<Protocol>(value).unwrap();
+        let of_catalog = protocol(serde_json::json!({
+            "minReaderVersion": 3,
+            "minWriterVersion": 7,
+            "readerFeatures": ["catalogManaged"],
+            "writerFeatures": ["catalogManaged", "inCommitTimestamp"],
+        }));
+        let features = [
+            TableFeatures::DeletionVectors,
+            TableFeatures::DomainMetadata,
+        ];
+        let names = |features: Option<&[TableFeature]>| {
+            let mut names: Vec<_> = features.unwrap().iter().map(ToString::to_string).collect();
+            names.sort_unstable();
+            names
+        };
+
+        let extended = protocol_with_table_features(of_catalog, &features);
+        assert_eq!(
+            names(extended.reader_features()),
+            ["catalogManaged", "deletionVectors"]
+        );
+        assert_eq!(
+            names(extended.writer_features()),
+            [
+                "catalogManaged",
+                "deletionVectors",
+                "domainMetadata",
+                "inCommitTimestamp"
+            ]
+        );
+
+        let old = protocol(serde_json::json!({"minReaderVersion": 1, "minWriterVersion": 2}));
+        let raised = protocol_with_table_features(old, &features);
+        assert_eq!(
+            (raised.min_reader_version(), raised.min_writer_version()),
+            (3, 7)
+        );
+        assert_eq!(names(raised.reader_features()), ["deletionVectors"]);
+    }
+
+    #[test]
     fn test_primitive() {
         let types: PrimitiveType = serde_json::from_str("\"string\"").unwrap();
         println!("{types:?}");

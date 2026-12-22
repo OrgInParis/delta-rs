@@ -9,6 +9,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use delta_kernel::schema::{ColumnMetadataKey, MetadataValue};
 use rstest::rstest;
 
+use super::super::exec::DeltaScanExec;
 use super::*;
 use crate::DeltaTable;
 use crate::operations::write::SchemaMode;
@@ -329,6 +330,26 @@ mod scans {
         schemas
     }
 
+    /// The schemas that the Delta scan in `plan` declares for its rows.
+    fn declared_schemas(plan: &Arc<dyn ExecutionPlan>) -> Vec<Schema> {
+        let mut schemas = Vec::new();
+        plan.apply(|node| {
+            if let Some(scan) = node.downcast_ref::<DeltaScanExec>() {
+                let contract = &scan.scan_plan.contract;
+                for schema in [
+                    &contract.scan_schema,
+                    &contract.result_schema,
+                    &contract.output_schema,
+                ] {
+                    schemas.push(schema.as_ref().clone());
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        schemas
+    }
+
     /// Runs `sql` here and in another process. Returns the leaves of `properties` that the scan
     /// reads, and the rows as text.
     async fn run(context: &SessionContext, sql: &str) -> (Vec<String>, Vec<String>) {
@@ -337,6 +358,14 @@ mod scans {
         let received = transported(Arc::clone(&plan), context).unwrap();
         let [schema] = parquet_schemas(&plan).try_into().unwrap();
         assert_eq!(parquet_schemas(&received), [schema.clone()]);
+        let declared = declared_schemas(&plan);
+        assert_eq!(declared.len(), 3);
+        for declared in declared {
+            // A column that only the filter reads is not in the result.
+            if declared.field_with_name("properties").is_ok() {
+                assert_eq!(leaves(&declared), leaves(&schema));
+            }
+        }
 
         let rows = collect(plan, context.task_ctx()).await.unwrap();
         assert_eq!(collect(received, context.task_ctx()).await.unwrap(), rows);
