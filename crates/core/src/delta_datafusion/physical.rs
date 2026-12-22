@@ -28,6 +28,7 @@ pub(crate) struct MetricObserverExec {
     id: String,
     metrics: ExecutionPlanMetricsSet,
     update: MetricObserverFunction,
+    observation_id: uuid::Uuid,
 }
 
 impl MetricObserverExec {
@@ -37,6 +38,7 @@ impl MetricObserverExec {
             id,
             metrics: ExecutionPlanMetricsSet::new(),
             update: f,
+            observation_id: uuid::Uuid::new_v4(),
         }
     }
 
@@ -45,8 +47,16 @@ impl MetricObserverExec {
         inputs: &[Arc<dyn ExecutionPlan>],
         f: MetricObserverFunction,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Self::of_inputs(id, inputs, f)?))
+    }
+
+    fn of_inputs(
+        id: String,
+        inputs: &[Arc<dyn ExecutionPlan>],
+        f: MetricObserverFunction,
+    ) -> DataFusionResult<Self> {
         match inputs {
-            [input] => Ok(Arc::new(MetricObserverExec::new(id, input.clone(), f))),
+            [input] => Ok(MetricObserverExec::new(id, input.clone(), f)),
             _ => Err(datafusion::common::DataFusionError::External(Box::new(
                 DeltaTableError::Generic("MetricObserverExec expects only one child".into()),
             ))),
@@ -55,6 +65,23 @@ impl MetricObserverExec {
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    pub(crate) fn observation_id(&self) -> uuid::Uuid {
+        self.observation_id
+    }
+
+    pub(crate) fn with_observation_id(mut self, id: uuid::Uuid) -> Self {
+        self.observation_id = id;
+        self
+    }
+
+    pub(crate) fn restore_counts(&self, counts: &std::collections::BTreeMap<String, usize>) {
+        for (name, count) in counts {
+            datafusion::physical_plan::metrics::MetricBuilder::new(&self.metrics)
+                .global_counter(name.clone())
+                .add(*count);
+        }
     }
 }
 
@@ -129,7 +156,10 @@ impl ExecutionPlan for MetricObserverExec {
         children: Vec<Arc<dyn ExecutionPlan>>,
         _options: ReplaceChildrenOptions,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        MetricObserverExec::try_new(self.id.clone(), &children, self.update)
+        Ok(Arc::new(
+            MetricObserverExec::of_inputs(self.id.clone(), &children, self.update)?
+                .with_observation_id(self.observation_id),
+        ))
     }
 
     fn with_new_children(

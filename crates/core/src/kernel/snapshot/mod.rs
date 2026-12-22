@@ -227,6 +227,17 @@ fn is_missing_table(error: &delta_kernel::Error) -> bool {
 }
 
 impl Snapshot {
+    /// Capture the already pinned kernel metadata for physical-plan transport.
+    ///
+    /// This does not load a newer snapshot or serialize an engine or credentials.
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn from_kernel_for_transport(inner: Arc<KernelSnapshot>) -> Self {
+        Self {
+            inner,
+            materialized_files: None,
+        }
+    }
+
     /// Build a snapshot of the table at `table_root` using the provided kernel `engine`.
     ///
     /// When `version` is `None` the latest available version is loaded. This is the engine-aware
@@ -1458,6 +1469,12 @@ impl EagerSnapshot {
     /// Get the underlying snapshot
     pub(crate) fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    /// Build a native scan of this already-resolved snapshot, preserving its
+    /// catalog-managed commit visibility and exact version.
+    pub fn scan_builder(&self) -> ScanBuilder {
+        self.snapshot.scan_builder()
     }
 
     /// Get the table version of the snapshot

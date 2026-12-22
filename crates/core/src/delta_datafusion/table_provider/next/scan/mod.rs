@@ -79,7 +79,9 @@ use url::Url;
 pub use self::exec::DeltaScanExec;
 use self::exec::DvExecutionState;
 use self::exec_meta::DeltaScanMetaExec;
-pub(crate) use self::plan::{KernelScanPlan, ProjectedScanContract, supports_filters_pushdown};
+pub(crate) use self::plan::{
+    KernelScanPlan, ProjectedScanContract, RowIndexKind, supports_filters_pushdown,
+};
 use self::replay::{ScanFileContext, ScanFileStream};
 pub(crate) use self::runtime_filter::RuntimeFileFilter;
 use self::runtime_filter::RuntimeScanFilePruner;
@@ -97,14 +99,23 @@ use crate::{
 
 mod exec;
 mod exec_meta;
+mod narrow;
 mod plan;
 mod replay;
 mod runtime_filter;
+pub(crate) mod transport;
 
 type ScanMetadataStream = Pin<Box<dyn Stream<Item = Result<ScanMetadata, DeltaTableError>> + Send>>;
 type PublicFileIdMap = HashMap<String, String>;
 type PhysicalFileIdentityMap = HashMap<String, PhysicalFileIdentity>;
 const PHYSICAL_POSITION_COLUMN: &str = "__delta_rs_physical_position";
+
+/// The virtual Parquet column with the zero-based position of each row in its file.
+fn physical_position_field() -> FieldRef {
+    Arc::new(
+        Field::new(PHYSICAL_POSITION_COLUMN, DataType::Int64, true).with_extension_type(RowNumber),
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PhysicalFileIdentity {
@@ -556,7 +567,8 @@ async fn get_data_scan_plan(
         metrics,
         ..
     } = replayed;
-    let has_deletion_vectors = !dvs.is_empty();
+    // Deletion vectors and row offsets refer to the physical position of a row in its file.
+    let reads_positions = !dvs.is_empty() || scan_plan.contract.retains_row_offset();
     let mut partition_stats = HashMap::new();
     let log_counts: Vec<_> = files.iter().map(|file| file.num_records).collect();
 
@@ -598,7 +610,7 @@ async fn get_data_scan_plan(
     let mut dv_metadata_caches: HashMap<ObjectStoreUrl, Arc<FileMetadataCache>> = HashMap::new();
     let mut uses_dv_cache = vec![false; partitioned_files.len()];
 
-    let dv_state = if has_deletion_vectors {
+    let dv_state = if reads_positions {
         let file_id_name = scan_plan.contract.file_id_field.name();
         if file_id_name == PHYSICAL_POSITION_COLUMN
             || scan_plan
@@ -702,7 +714,7 @@ async fn get_data_scan_plan(
                     .expect("DV store must have a scan-local metadata cache")
                     .clone()
             });
-            (store, files, has_deletion_vectors, cache)
+            (store, files, reads_positions, cache)
         });
 
     // TODO(roeap); not sure exactly how row tracking is implemented in kernel right now
@@ -723,10 +735,13 @@ async fn get_data_scan_plan(
         &file_id_field,
         predicate,
         file_pruner.as_ref().map(|pruner| pruner.predicate()),
+        scan_partitions(
+            session,
+            reads_positions || scan_plan.contract.retain_row_index,
+        ),
     )
     .await?;
-    let pq_plan = if has_deletion_vectors && pq_plan.properties().partitioning.partition_count() > 1
-    {
+    let pq_plan = if reads_positions && pq_plan.properties().partitioning.partition_count() > 1 {
         Arc::new(CoalescePartitionsExec::new(pq_plan)) as Arc<dyn ExecutionPlan>
     } else {
         pq_plan
@@ -787,6 +802,22 @@ fn update_partition_stats(
     }
 
     Ok(())
+}
+
+/// How many partitions share the files of one store.
+///
+/// A scan that needs its input in one stream coalesces its partitions. An executor that runs
+/// each partition as an isolated task puts that node in another stage than the scan, but the
+/// scan can only read its own Parquet input. Such an executor turns work stealing between
+/// partitions off, and then one partition reads all files.
+fn scan_partitions(session: &dyn Session, needs_one_stream: bool) -> usize {
+    let config = session.config();
+    let isolated_partitions = !config.options().execution.enable_file_stream_work_stealing;
+    if needs_one_stream && isolated_partitions {
+        1
+    } else {
+        config.target_partitions()
+    }
 }
 
 type FilesByStore = (
@@ -956,6 +987,8 @@ async fn get_read_plan(
     // rows, and the deletion vector of a file must see all rows of that file. This predicate is
     // always set, because it keeps or removes a file with all its rows.
     file_predicate: Option<Arc<dyn PhysicalExpr>>,
+    // How many partitions share the files of one store.
+    target_partitions: usize,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let mut plans = Vec::new();
 
@@ -988,10 +1021,7 @@ async fn get_read_plan(
             .with_table_partition_cols(vec![file_id_field.clone()]);
         let table_schema = if has_deletion_vectors {
             builder
-                .with_virtual_columns(vec![Arc::new(
-                    Field::new(PHYSICAL_POSITION_COLUMN, DataType::Int64, true)
-                        .with_extension_type(RowNumber),
-                )])
+                .with_virtual_columns(vec![physical_position_field()])
                 .build()
         } else {
             builder.build()
@@ -1055,8 +1085,7 @@ async fn get_read_plan(
             file_source = file_source.with_predicate(predicate);
         }
 
-        let file_groups =
-            partitioned_files_to_file_groups(files, state.config().target_partitions());
+        let file_groups = partitioned_files_to_file_groups(files, target_partitions);
         let full_table_width = full_table_schema.fields().len();
         let (file_groups, mut statistics) =
             compute_all_files_statistics(file_groups, full_table_schema, true, false)?;
@@ -1919,6 +1948,7 @@ mod tests {
             &file_id_field,
             None,
             None,
+            session.state().config().target_partitions(),
         )
         .await?;
         let batches = collect(plan, session.task_ctx()).await?;
@@ -1943,6 +1973,7 @@ mod tests {
             &file_id_field,
             None,
             None,
+            session.state().config().target_partitions(),
         )
         .await?;
         let batches = collect(plan, session.task_ctx()).await?;
@@ -1972,6 +2003,7 @@ mod tests {
             &file_id_field,
             None,
             None,
+            session.state().config().target_partitions(),
         )
         .await?;
         let batches = collect(plan, session.task_ctx()).await?;
@@ -2047,6 +2079,7 @@ mod tests {
             &file_id_field,
             None,
             None,
+            session.state().config().target_partitions(),
         )
         .await?;
         let batches = collect(plan, session.task_ctx()).await?;
@@ -2086,6 +2119,7 @@ mod tests {
             &file_id_field,
             None,
             None,
+            session.state().config().target_partitions(),
         )
         .await?;
         let batches = collect(plan, session.task_ctx()).await?;
@@ -2274,6 +2308,7 @@ mod tests {
             &file_id_field,
             None,
             None,
+            session.state().config().target_partitions(),
         )
         .await?;
         let batches = collect(plan, session.task_ctx()).await?;
@@ -2339,6 +2374,7 @@ mod tests {
             &file_id_field,
             Some(&predicate),
             None,
+            session.state().config().target_partitions(),
         )
         .await?;
         let batches = collect(plan, session.task_ctx()).await?;
@@ -2403,6 +2439,7 @@ mod tests {
             &file_id_field,
             Some(&predicate),
             None,
+            session.state().config().target_partitions(),
         )
         .await?;
         let batches = collect(plan, session.task_ctx()).await?;
@@ -2480,6 +2517,7 @@ mod tests {
             &file_id_field,
             Some(&predicate),
             None,
+            session.state().config().target_partitions(),
         )
         .await?;
         let batches = collect(plan, session.task_ctx()).await?;
@@ -2554,6 +2592,7 @@ mod tests {
             &file_id_field,
             Some(&predicate),
             None,
+            session.state().config().target_partitions(),
         )
         .await?;
         let batches = collect(plan, session.task_ctx()).await?;
@@ -2629,6 +2668,7 @@ mod tests {
             &file_id_field,
             Some(&predicate),
             None,
+            session.state().config().target_partitions(),
         )
         .await?;
         let batches = collect(plan, session.task_ctx()).await?;
@@ -2716,6 +2756,7 @@ mod tests {
             &file_id_field,
             Some(&predicate),
             None,
+            session.state().config().target_partitions(),
         )
         .await?;
         let batches = collect(plan, session.task_ctx()).await?;

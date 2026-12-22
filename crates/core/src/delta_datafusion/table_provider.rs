@@ -12,6 +12,7 @@ use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::filter_pushdown::{FilterDescription, FilterPushdownPhase};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr,
@@ -247,6 +248,7 @@ pub struct TableProviderBuilder {
     session: Option<Arc<dyn Session>>,
     file_column: Option<String>,
     row_index_column: Option<String>,
+    row_index_kind: next::RowIndexKind,
     table_version: Option<Version>,
     /// Predicates used only for file skipping in kernel log replay
     file_skipping_predicates: Option<Vec<Expr>>,
@@ -262,6 +264,7 @@ impl fmt::Debug for TableProviderBuilder {
             .field("has_session", &self.session.is_some())
             .field("file_column", &self.file_column)
             .field("row_index_column", &self.row_index_column)
+            .field("row_index_kind", &self.row_index_kind)
             .field("table_version", &self.table_version)
             .field("file_skipping_predicates", &self.file_skipping_predicates)
             .field("file_selection", &self.file_selection)
@@ -284,6 +287,7 @@ impl TableProviderBuilder {
             session: None,
             file_column: None,
             row_index_column: None,
+            row_index_kind: next::RowIndexKind::default(),
             table_version: None,
             file_skipping_predicates: None,
             file_selection: None,
@@ -336,6 +340,18 @@ impl TableProviderBuilder {
     /// Add a row index column to scan output.
     pub(crate) fn with_row_index_column(mut self, row_index_column: impl ToString) -> Self {
         self.row_index_column = Some(row_index_column.to_string());
+        self.row_index_kind = next::RowIndexKind::SurvivingOrdinal;
+        self
+    }
+
+    /// Append the zero-based physical row offset within its source file.
+    ///
+    /// The Parquet reader supplies the offset, so filters, limits and deletion vectors do not
+    /// change it. Pair this column with [`Self::with_file_column`] to distinguish records from
+    /// different files. The requested name must be absent from the schema.
+    pub fn with_row_offset_column(mut self, row_offset_column: impl ToString) -> Self {
+        self.row_index_column = Some(row_offset_column.to_string());
+        self.row_index_kind = next::RowIndexKind::PhysicalOffset;
         self
     }
 
@@ -394,6 +410,7 @@ impl TableProviderBuilder {
             session,
             file_column,
             row_index_column,
+            row_index_kind,
             table_version,
             file_skipping_predicates,
             file_selection,
@@ -441,7 +458,9 @@ impl TableProviderBuilder {
 
         let mut provider = next::DeltaScan::new(snapshot, config)?;
         if let Some(row_index_column) = row_index_column {
-            provider = provider.with_row_index_column(row_index_column)?;
+            provider = provider
+                .with_row_index_column(row_index_column)?
+                .with_row_index_kind(row_index_kind);
         }
         if let Some(log_store) = log_store {
             provider = provider.with_log_store(log_store);
@@ -672,6 +691,24 @@ impl ExecutionPlan for DeltaScan {
         self.parquet_scan.execute(partition, context)
     }
 
+    /// Offer the projection to the Parquet scan. It resolves an access such as `address.city` to
+    /// the leaf that holds the field, and then decodes that leaf alone.
+    fn try_swapping_with_projection(
+        &self,
+        projection: &ProjectionExec,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let Some(parquet_scan) = self.parquet_scan.try_swapping_with_projection(projection)? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(DeltaScan {
+            table_url: self.table_url.clone(),
+            config: self.config.clone(),
+            parquet_scan,
+            logical_schema: self.logical_schema.clone(),
+            metrics: self.metrics.clone(),
+        })))
+    }
+
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
     }
@@ -739,8 +776,8 @@ mod tests {
         drain_recorded_object_store_operations as drain_recorded_ops, recording_log_store,
     };
     use crate::{DeltaTable, DeltaTableError};
-    use arrow::array::{ArrayRef, Int64Array, StringArray, StringViewArray};
-    use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
+    use arrow::array::{ArrayRef, AsArray as _, Int64Array, StringArray, StringViewArray};
+    use arrow::datatypes::{DataType as ArrowDataType, Field, Int64Type, Schema, UInt64Type};
     use arrow::record_batch::RecordBatch;
     use datafusion::datasource::MemTable;
     use datafusion::execution::context::SessionState;
@@ -940,6 +977,67 @@ mod tests {
         assert!(
             replay_ops.iter().all(|op| !op.is_log_replay_read()),
             "expected loaded table provider scan to reuse seeded snapshot state, got {replay_ops:?}",
+        );
+    }
+
+    /// The ids of `table` with their row offsets, for the rows that `filter` keeps.
+    async fn ids_and_offsets(table: &DeltaTable, filter: &str) -> Vec<(i64, u64)> {
+        let ctx = crate::delta_datafusion::create_session().into_inner();
+        let provider = table
+            .table_provider()
+            .with_file_column("file_id")
+            .with_row_offset_column("offset_in_file")
+            .await
+            .unwrap();
+        ctx.register_table("items", provider).unwrap();
+        let batches = ctx
+            .sql(&format!(
+                "SELECT id, offset_in_file FROM items WHERE {filter} AND file_id IS NOT NULL \
+                 ORDER BY offset_in_file"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch.column(0).as_primitive::<Int64Type>().values();
+                let offsets = batch.column(1).as_primitive::<UInt64Type>().values();
+                ids.iter().copied().zip(offsets.iter().copied())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_row_offsets_are_physical_positions_under_filters() {
+        let table = create_in_memory_id_table().await.unwrap();
+        let data = RecordBatch::try_from_iter_with_nullable(vec![(
+            "id",
+            Arc::new(Int64Array::from(vec![5, 8, 8, 7])) as ArrayRef,
+            true,
+        )])
+        .unwrap();
+        let table = table.write(vec![data]).await.unwrap();
+
+        assert_eq!(
+            ids_and_offsets(&table, "true").await,
+            vec![(5, 0), (8, 1), (8, 2), (7, 3)]
+        );
+        // A filter drops rows. It does not renumber the rows that it keeps.
+        assert_eq!(
+            ids_and_offsets(&table, "id = 8").await,
+            vec![(8, 1), (8, 2)]
+        );
+        assert_eq!(ids_and_offsets(&table, "id = 7").await, vec![(7, 3)]);
+        assert!(
+            table
+                .table_provider()
+                .with_row_offset_column("id")
+                .await
+                .is_err(),
+            "the offset column must not hide a data column"
         );
     }
 

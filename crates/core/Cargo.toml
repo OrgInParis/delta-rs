@@ -57,6 +57,7 @@ datafusion-datasource = { workspace = true, optional = true, default-features = 
 datafusion-physical-expr-adapter = { workspace = true, optional = true }
 datafusion-proto = { workspace = true, optional = true }
 deltalake-kernel-executor = { version = "2.0", path = "../kernel-executor", optional = true }
+prost = { version = "0.14", optional = true }
 
 # serde
 serde = { workspace = true, features = ["derive"] }
@@ -134,6 +135,7 @@ datafusion = [
     "datafusion-physical-expr-adapter",
     "datafusion-proto",
     "dep:deltalake-kernel-executor",
+    "dep:prost",
 ]
 datafusion-ext = ["datafusion"]
 # DataFusion file codecs (gzip, bzip2, xz, zstd), including liblzma. Parquet codecs do not need this.

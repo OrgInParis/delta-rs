@@ -618,6 +618,11 @@ pub struct DataValidationExec {
 }
 
 impl DataValidationExec {
+    /// The combined check and the single checks behind it.
+    pub(super) fn transport_fields(&self) -> (&Arc<dyn PhysicalExpr>, &[PhysicalValidationCheck]) {
+        (&self.check_expression, &self.labeled_checks)
+    }
+
     pub(crate) fn try_new_with_predicates_and_schema(
         session: &dyn Session,
         input: Arc<dyn ExecutionPlan>,

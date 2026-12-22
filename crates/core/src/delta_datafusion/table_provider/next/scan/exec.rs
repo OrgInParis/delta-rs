@@ -9,13 +9,13 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arrow::array::{RecordBatch, StringArray};
-use arrow::compute::filter_record_batch;
+use arrow::compute::{cast, filter_record_batch};
 use arrow::datatypes::{FieldRef, Schema, SchemaRef, UInt16Type};
 use arrow_array::StringViewArray;
 use arrow_array::{Array, ArrayRef, BooleanArray, UInt64Array};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::error::{DataFusionError, Result};
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     ColumnStatistics, HashMap, exec_err, internal_datafusion_err, internal_err, plan_err,
 };
@@ -26,6 +26,8 @@ use datafusion::physical_expr::{Distribution, EquivalenceProperties, PhysicalSor
 use datafusion::physical_plan::execution_plan::{CardinalityEffect, PlanProperties};
 use datafusion::physical_plan::filter_pushdown::{FilterDescription, FilterPushdownPhase};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::proto::ExecutionPlanEncodeCtx;
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
@@ -36,6 +38,7 @@ use datafusion::physical_plan::{
 use datafusion::scalar::ScalarValue;
 use datafusion_datasource::{file_scan_config::FileScanConfig, source::DataSourceExec};
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
+use datafusion_proto::protobuf::PhysicalPlanNode;
 use delta_kernel::schema::DataType as KernelDataType;
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::{EvaluationHandler, ExpressionRef};
@@ -43,9 +46,11 @@ use deltalake_kernel_executor::query::scan::expr_adapter::DeltaPhysicalExprAdapt
 use futures::TryStreamExt as _;
 use futures::stream::{Stream, StreamExt};
 
+use super::narrow::{self, FieldAccess};
 use super::plan::KernelScanPlan;
 use super::runtime_filter::RuntimeScanFilePruner;
 use crate::delta_datafusion::file_id::file_id_field;
+use crate::delta_datafusion::physical_codec;
 use crate::kernel::ARROW_HANDLER;
 use crate::kernel::arrow::engine_ext::ExpressionEvaluatorExt;
 
@@ -69,7 +74,46 @@ impl DvExecutionState {
         matches!(self, Self::Physical { .. })
     }
 
-    fn entries(&self) -> Option<&Arc<HashMap<String, DeletionVectorEntry>>> {
+    /// The state of a scan whose `input` was encoded by another process. The files of `input`
+    /// are the files of `entries`, so their decoded metadata is their identity here.
+    pub(super) fn of_decoded_input(
+        entries: HashMap<String, DeletionVectorEntry>,
+        input: &Arc<dyn ExecutionPlan>,
+    ) -> Result<Self> {
+        let mut identities = super::PhysicalFileIdentityMap::new();
+        input.apply(|node| {
+            if let Some(source) = node.downcast_ref::<DataSourceExec>()
+                && let Some(config) = source.data_source().downcast_ref::<FileScanConfig>()
+            {
+                for file in config.file_groups.iter().flat_map(|group| group.iter()) {
+                    let Some(file_id) = file.partition_values.first().and_then(scalar_file_id)
+                    else {
+                        return plan_err!("DV child file has no scan file ID");
+                    };
+                    if !entries.contains_key(file_id) {
+                        return plan_err!("DV child has unknown file ID '{file_id}'");
+                    }
+                    identities.insert(
+                        file_id.to_owned(),
+                        super::PhysicalFileIdentity {
+                            object_store_url: config.object_store_url.clone(),
+                            object_meta: file.object_meta.clone(),
+                        },
+                    );
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if identities.len() != entries.len() {
+            return plan_err!("DV child omits selected files");
+        }
+        Ok(Self::Physical {
+            entries: Arc::new(entries),
+            physical_file_identities: Arc::new(identities),
+        })
+    }
+
+    pub(super) fn entries(&self) -> Option<&Arc<HashMap<String, DeletionVectorEntry>>> {
         match self {
             Self::NotPresent => None,
             Self::Physical { entries, .. } => Some(entries),
@@ -94,6 +138,17 @@ pub(super) struct DeletionVectorEntry {
     pub row_count: Option<u64>,
 }
 
+/// The scan file ID in the partition values of a child file.
+fn scalar_file_id(value: &ScalarValue) -> Option<&str> {
+    match value {
+        ScalarValue::Dictionary(_, value) => scalar_file_id(value),
+        ScalarValue::Utf8(Some(value)) | ScalarValue::LargeUtf8(Some(value)) => {
+            Some(value.as_str())
+        }
+        _ => None,
+    }
+}
+
 /// Physical execution plan for scanning Delta tables.
 ///
 /// Wraps a Parquet reader execution plan and applies Delta Lake protocol transformations
@@ -112,15 +167,15 @@ pub(super) struct DeletionVectorEntry {
 /// 4. Result is cast to the projected scan contract's result schema
 #[derive(Clone, Debug)]
 pub struct DeltaScanExec {
-    scan_plan: Arc<KernelScanPlan>,
+    pub(super) scan_plan: Arc<KernelScanPlan>,
     /// Execution plan yielding the raw data read from data files.
     input: Arc<dyn ExecutionPlan>,
     /// Transforms to be applied to data eminating from individual files
-    transforms: Arc<HashMap<String, ExpressionRef>>,
+    pub(super) transforms: Arc<HashMap<String, ExpressionRef>>,
     /// The planner records deletion vector masks and physical file ownership here.
-    dv_state: DvExecutionState,
+    pub(super) dv_state: DvExecutionState,
     /// Public file paths keyed by compact scan file id.
-    public_file_ids: Arc<super::PublicFileIdMap>,
+    pub(super) public_file_ids: Arc<super::PublicFileIdMap>,
     /// Execution metrics
     metrics: ExecutionPlanMetricsSet,
     /// File id column name carried by the input batches for per file correlation.
@@ -130,9 +185,9 @@ pub struct DeltaScanExec {
     /// plan properties
     properties: Arc<PlanProperties>,
     /// Aggregated partition column statistics
-    partition_stats: HashMap<String, ColumnStatistics>,
+    pub(super) partition_stats: HashMap<String, ColumnStatistics>,
     /// Selects the files to read when the scan starts, see [`super::RuntimeFileFilter`].
-    file_pruner: Option<Arc<RuntimeScanFilePruner>>,
+    pub(super) file_pruner: Option<Arc<RuntimeScanFilePruner>>,
 }
 
 impl DisplayAs for DeltaScanExec {
@@ -225,6 +280,19 @@ impl DeltaScanExec {
         self.dv_state.is_present()
     }
 
+    /// Check that the scan can apply deletion vectors to its input.
+    pub(super) fn validate_input(&self) -> Result<()> {
+        if self.has_deletion_vectors() {
+            self.validate_dv_child_topology(&self.input)?;
+        }
+        Ok(())
+    }
+
+    /// The input in the form that another process can decode, see [`super::transport`].
+    pub(crate) fn portable_input(&self) -> Result<Arc<dyn ExecutionPlan>> {
+        super::transport::portable_input(Arc::clone(&self.input), self.file_pruner.as_deref())
+    }
+
     fn validate_dv_child_topology(&self, input: &Arc<dyn ExecutionPlan>) -> Result<()> {
         if input.schema() != self.input.schema() {
             return plan_err!("DV child schema differs from the planned schema");
@@ -238,16 +306,6 @@ impl DeltaScanExec {
             }
             for child in plan.children() {
                 collect_sources(child, sources);
-            }
-        }
-
-        fn scalar_file_id(value: &ScalarValue) -> Option<&str> {
-            match value {
-                ScalarValue::Dictionary(_, value) => scalar_file_id(value),
-                ScalarValue::Utf8(Some(value)) | ScalarValue::LargeUtf8(Some(value)) => {
-                    Some(value.as_str())
-                }
-                _ => None,
             }
         }
 
@@ -524,6 +582,62 @@ impl ExecutionPlan for DeltaScanExec {
         }
     }
 
+    /// Narrow the scan to the struct fields that the projection reads, see
+    /// [`narrow`](super::narrow). The projection itself stays above the scan.
+    ///
+    /// The scan stays as it is if the table maps column names, because the names in the files
+    /// then differ from those in the projection, and if it retains a row index. It also stays if
+    /// a field belongs to a column that is not read from Parquet, such as a partition column.
+    fn try_swapping_with_projection(
+        &self,
+        projection: &ProjectionExec,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        if self
+            .scan_plan
+            .table_configuration()
+            .is_feature_enabled(&TableFeature::ColumnMapping)
+        {
+            return Ok(None);
+        }
+        if self.scan_plan.contract.retained_row_index_field().is_some() {
+            return Ok(None);
+        }
+        let Some(access) = narrow::access_of(projection.expr(), &self.schema()) else {
+            return Ok(None);
+        };
+        let reads_field_of_added_column = access.iter().any(|(name, column)| {
+            matches!(column, FieldAccess::Fields(_))
+                && self
+                    .scan_plan
+                    .parquet_read_schema
+                    .field_with_name(name)
+                    .is_err()
+        });
+        if reads_field_of_added_column {
+            return Ok(None);
+        }
+        let Some(narrowed) = self.scan_plan.narrowed(&access)? else {
+            return Ok(None);
+        };
+        let Some(input) = narrow::narrowed_parquet_input(&self.input, &narrowed)? else {
+            return Ok(None);
+        };
+        let scan = Self::new(
+            Arc::new(narrowed),
+            input,
+            Arc::clone(&self.transforms),
+            self.dv_state.clone(),
+            Arc::clone(&self.public_file_ids),
+            self.partition_stats.clone(),
+            self.metrics.clone(),
+        )
+        .with_file_pruner(self.file_pruner.clone());
+        Ok(Some(Arc::new(ProjectionExec::try_new(
+            projection.expr().iter().cloned(),
+            Arc::new(scan) as Arc<dyn ExecutionPlan>,
+        )?)))
+    }
+
     fn execute(
         &self,
         partition: usize,
@@ -566,7 +680,7 @@ impl ExecutionPlan for DeltaScanExec {
 
         Ok(Box::pin(DeltaScanStream {
             scan_plan: Arc::clone(&self.scan_plan),
-            kernel_type: Arc::clone(self.scan_plan.scan.logical_schema()).into(),
+            kernel_type: Arc::clone(&self.scan_plan.evaluator_output_schema).into(),
             input,
             baseline_metrics: BaselineMetrics::new(&self.metrics, partition),
             transforms: Arc::clone(&self.transforms),
@@ -581,6 +695,10 @@ impl ExecutionPlan for DeltaScanExec {
                 &self.scan_plan.contract.result_schema,
             )),
         }))
+    }
+
+    fn try_to_proto(&self, ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Option<PhysicalPlanNode>> {
+        physical_codec::encode_data_scan(self, ctx).map(Some)
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -828,6 +946,7 @@ impl DeltaScanStream {
         file_id: String,
         mut file_id_idx: usize,
     ) -> Result<RecordBatch> {
+        let mut kept_positions = None;
         let mut batch = if let Some(entries) = &self.entries {
             let entry = entries.get(&file_id).ok_or_else(|| {
                 DataFusionError::Execution(format!("unknown compact file id '{file_id}'"))
@@ -871,7 +990,7 @@ impl DeltaScanStream {
             if position_idx < file_id_idx {
                 file_id_idx -= 1;
             }
-            filtered.remove_column(position_idx);
+            kept_positions = Some(filtered.remove_column(position_idx));
             filtered
         } else {
             batch
@@ -881,7 +1000,7 @@ impl DeltaScanStream {
         let result = if let Some(transform) = self.transforms.get(&file_id) {
             let evaluator = ARROW_HANDLER
                 .new_expression_evaluator(
-                    self.scan_plan.scan.physical_schema().clone(),
+                    Arc::clone(&self.scan_plan.evaluator_input_schema),
                     transform.clone(),
                     self.kernel_type.clone(),
                 )
@@ -914,15 +1033,45 @@ impl DeltaScanStream {
             )
         }?;
 
-        self.append_row_index(result, &file_id)
+        self.append_row_index(result, &file_id, kept_positions)
     }
 
-    fn append_row_index(&mut self, batch: RecordBatch, file_id: &str) -> Result<RecordBatch> {
+    /// Append the row index that the contract retains. `positions` are the physical positions
+    /// of the rows of `batch`, for scans that read them.
+    fn append_row_index(
+        &mut self,
+        batch: RecordBatch,
+        file_id: &str,
+        positions: Option<ArrayRef>,
+    ) -> Result<RecordBatch> {
         let Some(row_index_field) = self.row_index_field.clone() else {
             return Ok(batch);
         };
 
-        let row_count = u64::try_from(batch.num_rows()).map_err(|_| {
+        let row_index = if self.scan_plan.contract.retains_row_offset() {
+            let positions = positions.ok_or_else(|| {
+                internal_datafusion_err!(
+                    "the scan read no physical row positions for file '{file_id}'"
+                )
+            })?;
+            cast(&positions, row_index_field.data_type())?
+        } else {
+            self.next_row_ordinals(batch.num_rows(), file_id)?
+        };
+        let mut columns = batch.columns().to_vec();
+        columns.push(row_index);
+        let mut fields = batch.schema().fields().to_vec();
+        fields.push(row_index_field);
+
+        Ok(RecordBatch::try_new(
+            Arc::new(Schema::new(fields)),
+            columns,
+        )?)
+    }
+
+    /// The ordinals of the next `row_count` surviving rows of a file.
+    fn next_row_ordinals(&mut self, row_count: usize, file_id: &str) -> Result<ArrayRef> {
+        let row_count = u64::try_from(row_count).map_err(|_| {
             internal_datafusion_err!("batch row count does not fit u64 while assigning row indexes")
         })?;
         let next_row_index = self
@@ -943,16 +1092,7 @@ impl DeltaScanStream {
         };
         *next_row_index = end;
 
-        let row_index: ArrayRef = Arc::new(UInt64Array::from(values));
-        let mut columns = batch.columns().to_vec();
-        columns.push(row_index);
-        let mut fields = batch.schema().fields().to_vec();
-        fields.push(row_index_field);
-
-        Ok(RecordBatch::try_new(
-            Arc::new(Schema::new(fields)),
-            columns,
-        )?)
+        Ok(Arc::new(UInt64Array::from(values)))
     }
 }
 

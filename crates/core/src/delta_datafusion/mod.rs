@@ -97,8 +97,11 @@ mod file_id;
 mod find_files;
 pub mod logical;
 pub mod physical;
+pub mod physical_codec;
 pub mod planner;
+mod scoped_object_store;
 mod session;
+pub mod write_observations;
 pub use session::SessionFallbackPolicy;
 pub(crate) use session::{SessionResolveContext, resolve_session_state};
 mod table_provider;
@@ -123,7 +126,13 @@ impl From<DataFusionError> for DeltaTableError {
             DataFusionError::IoError(source) => DeltaTableError::Io { source },
             DataFusionError::ObjectStore(source) => DeltaTableError::from(*source),
             DataFusionError::ParquetError(source) => DeltaTableError::from(*source),
-            _ => DeltaTableError::Generic(err.to_string()),
+            // Preserve the typed cause across execution-plan boundaries. In
+            // particular, validation streams return External(InvalidData),
+            // often wrapped in Context/Shared by DataFusion. Rendering here
+            // erased the distinction between invalid input and broken state.
+            _ => DeltaTableError::GenericError {
+                source: Box::new(err),
+            },
         }
     }
 }

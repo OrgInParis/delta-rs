@@ -45,6 +45,7 @@ use url::Url;
 pub use self::scan::DeltaScanExec;
 pub(crate) use self::scan::KernelScanPlan;
 use self::scan::ProjectedScanContract;
+pub(crate) use self::scan::RowIndexKind;
 pub(crate) use self::scan::RuntimeFileFilter;
 use super::data_sink::DeltaDataSink;
 use crate::DeltaTableError;
@@ -57,7 +58,7 @@ use crate::logstore::LogStoreRef;
 use crate::protocol::SaveMode;
 use crate::table::normalize_table_url;
 
-mod scan;
+pub(crate) mod scan;
 
 /// Default column name for the file id column we add to files read from disk.
 pub(crate) use crate::delta_datafusion::file_id::FILE_ID_COLUMN_DEFAULT;
@@ -493,6 +494,8 @@ pub struct DeltaScan {
     /// Provider/public schema, including configured file id capability when enabled.
     full_schema: SchemaRef,
     row_index_column: Option<String>,
+    #[serde(default)]
+    row_index_kind: RowIndexKind,
     #[serde(skip)]
     file_skipping_predicate: Option<Vec<Expr>>,
     #[serde(skip)]
@@ -540,6 +543,7 @@ impl DeltaScan {
             scan_schema,
             full_schema,
             row_index_column: None,
+            row_index_kind: RowIndexKind::default(),
             file_skipping_predicate: None,
             log_store: None,
             file_selection: None,
@@ -618,6 +622,12 @@ impl DeltaScan {
         self.full_schema = Arc::new(Schema::new(fields));
         self.row_index_column = Some(column);
         Ok(self)
+    }
+
+    /// Set what the row index column counts.
+    pub(crate) fn with_row_index_kind(mut self, kind: RowIndexKind) -> Self {
+        self.row_index_kind = kind;
+        self
     }
 
     /// Attach the runtime log store handle required for session setup on read paths and writes.
@@ -766,7 +776,8 @@ impl TableProvider for DeltaScan {
             self.row_index_column.as_deref(),
             projection,
             filters,
-        )?;
+        )?
+        .with_row_index_kind(self.row_index_kind);
         let scan_plan = KernelScanPlan::try_new_with_contract(
             self.snapshot.snapshot(),
             contract,

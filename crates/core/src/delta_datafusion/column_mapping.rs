@@ -46,7 +46,7 @@ const DEFAULT_RANDOM_PREFIX_LENGTH: usize = 2;
 /// every write entry point — the DataFusion plan path (via [`ColumnMappingState::wrap_plan`]) and
 /// the `DeltaDataSink` stream path (via [`ColumnMappingState::transform_batch`]) — so they all
 /// emit physical names/ids, physical partition keys, and random-prefixed paths consistently.
-#[derive(Clone, Debug)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ColumnMappingState {
     mode: ColumnMappingMode,
     /// Kernel table schema carrying the `delta.columnMapping.*` annotations.
@@ -118,7 +118,7 @@ impl ColumnMappingState {
 /// See the [module docs](self) for details. Constructed via [`ColumnMappingExec::try_new`],
 /// which is a no-op (returns the input plan unchanged) when column mapping is disabled.
 #[derive(Debug)]
-struct ColumnMappingExec {
+pub(crate) struct ColumnMappingExec {
     input: Arc<dyn ExecutionPlan>,
     /// Output schema with physical column names and `field_id` metadata.
     physical_schema: SchemaRef,
@@ -126,6 +126,27 @@ struct ColumnMappingExec {
 }
 
 impl ColumnMappingExec {
+    pub(crate) fn from_physical_schema(
+        input: Arc<dyn ExecutionPlan>,
+        physical_schema: SchemaRef,
+    ) -> Result<Self> {
+        if input.schema().fields().len() != physical_schema.fields().len() {
+            return Err(DataFusionError::Plan(
+                "column mapping transport changed field count".into(),
+            ));
+        }
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(physical_schema.clone()),
+            input.properties().partitioning.clone(),
+            input.properties().emission_type,
+            input.properties().boundedness,
+        ));
+        Ok(Self {
+            input,
+            physical_schema,
+            properties,
+        })
+    }
     /// Wrap `input` so its output batches are rewritten to the physical schema.
     ///
     /// Returns `input` unchanged when `mode` is [`ColumnMappingMode::None`], so callers can
@@ -143,18 +164,10 @@ impl ColumnMappingExec {
         let physical_fields = physical_fields(input.schema().fields(), logical_schema, mode);
         let physical_schema = Arc::new(Schema::new(physical_fields));
 
-        let properties = PlanProperties::new(
-            EquivalenceProperties::new(physical_schema.clone()),
-            input.properties().partitioning.clone(),
-            input.properties().emission_type,
-            input.properties().boundedness,
-        );
-
-        Ok(Arc::new(Self {
+        Ok(Arc::new(Self::from_physical_schema(
             input,
             physical_schema,
-            properties: Arc::new(properties),
-        }))
+        )?))
     }
 }
 
