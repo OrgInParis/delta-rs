@@ -329,7 +329,7 @@ pub enum CommitOrBytes {
 }
 
 /// The logtail for a catalog managed table
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct CatalogLogTail {
     /// The tail log paths
     pub log_tail: Vec<LogPath>,

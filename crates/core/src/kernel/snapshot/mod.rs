@@ -343,6 +343,18 @@ impl Snapshot {
         engine: Arc<dyn Engine>,
         target_version: Option<Version>,
     ) -> DeltaResult<Arc<Self>> {
+        self.update_with_catalog(engine, target_version, None).await
+    }
+
+    /// Like [`Self::update`], for a table whose catalog provides `catalog_log_tail`.
+    ///
+    /// Only commits after this snapshot are read, whether they are published or not.
+    async fn update_with_catalog(
+        self: Arc<Self>,
+        engine: Arc<dyn Engine>,
+        target_version: Option<Version>,
+        catalog_log_tail: Option<CatalogLogTail>,
+    ) -> DeltaResult<Arc<Self>> {
         let current_version = self.version();
         if let Some(version) = target_version {
             if version < current_version {
@@ -353,7 +365,7 @@ impl Snapshot {
             }
             if version == current_version {
                 return self
-                    .refresh_same_version_checkpoint_if_needed(engine, version)
+                    .refresh_same_version_checkpoint_if_needed(engine, version, catalog_log_tail)
                     .await;
             }
             if version < self.version() {
@@ -367,6 +379,11 @@ impl Snapshot {
             let mut builder = KernelSnapshot::builder_from(current);
             if let Some(version) = target_version {
                 builder = builder.at_version(version);
+            }
+            if let Some(tail) = catalog_log_tail {
+                builder = builder
+                    .with_log_tail(tail.log_tail)
+                    .with_max_catalog_version(tail.max_version);
             }
             builder.build(task_engine.as_ref())
         })
@@ -400,6 +417,7 @@ impl Snapshot {
         self: Arc<Self>,
         engine: Arc<dyn Engine>,
         current_version: Version,
+        catalog_log_tail: Option<CatalogLogTail>,
     ) -> DeltaResult<Arc<Self>> {
         if self.checkpoint_version() == Some(current_version) {
             return Ok(self);
@@ -421,10 +439,14 @@ impl Snapshot {
             version = current_version,
             "rebuilding snapshot to adopt a newly available checkpoint at the current version"
         );
-        let snapshot =
-            Snapshot::try_new_with_engine(engine.clone(), table_root, Some(current_version))
-                .await
-                .map(Arc::new)?;
+        let snapshot = Snapshot::try_new_with_engine_and_catalog(
+            engine.clone(),
+            table_root,
+            Some(current_version),
+            catalog_log_tail,
+        )
+        .await
+        .map(Arc::new)?;
 
         match self.materialized_files() {
             Some(materialized_files) => {
@@ -1443,20 +1465,22 @@ impl EagerSnapshot {
         log_store: &dyn LogStore,
         target_version: Option<Version>,
     ) -> DeltaResult<()> {
-        // Catalog-managed tables: the incremental (filesystem-only) update path below can't see
-        // ratified-but-unpublished commits, and the catalog — not the filesystem — decides the
-        // latest version. Rebuild from the catalog-provided log tail instead.
-        // TODO(catalog-commits): make this incremental once kernel `builder_from` is wired with a
-        // refreshed catalog log tail.
-        if log_store.catalog_log_tail().await?.is_some() {
-            *self = EagerSnapshot::try_new(log_store, target_version).await?;
+        let previous_snapshot = self.snapshot.clone();
+        let catalog_log_tail = log_store.catalog_log_tail().await?;
+        // A catalog that is behind this snapshot has another table at the location, for example
+        // because the table was created again.
+        if target_version.is_none()
+            && catalog_log_tail
+                .as_ref()
+                .is_some_and(|tail| tail.max_version < previous_snapshot.version())
+        {
+            *self = EagerSnapshot::try_new(log_store, None).await?;
             return Ok(());
         }
 
-        let previous_snapshot = self.snapshot.clone();
         let updated_snapshot = previous_snapshot
             .clone()
-            .update(log_store.engine(), target_version)
+            .update_with_catalog(log_store.engine(), target_version, catalog_log_tail)
             .await?;
         if Arc::ptr_eq(&updated_snapshot, &previous_snapshot) {
             return Ok(());
@@ -1623,6 +1647,7 @@ mod tests {
 
     use arrow_ipc::writer::FileWriter;
     use arrow_schema::DataType as ArrowDataType;
+    use delta_kernel::LogPath;
     use delta_kernel::expressions::Scalar;
     use futures::TryStreamExt;
     use itertools::Itertools;
@@ -3601,6 +3626,101 @@ mod tests {
              order as a fresh kernel replay with predicate = None",
         );
 
+        Ok(())
+    }
+
+    /// The paths of the files in `snapshot`.
+    fn paths(snapshot: &EagerSnapshot) -> Vec<String> {
+        let files = snapshot.log_data();
+        let mut paths: Vec<_> = files.iter().map(|file| file.path().to_string()).collect();
+        paths.sort_unstable();
+        paths
+    }
+
+    #[tokio::test]
+    async fn a_refresh_reads_only_the_new_commits_of_a_catalog() -> TestResult {
+        use crate::test_utils::catalog_managed::{
+            CatalogManagedTestStore, metadata_action, write_commits,
+        };
+        use std::sync::atomic::Ordering;
+
+        let directory = tempfile::tempdir()?;
+        let commit = |time: i64, file: &str| {
+            vec![
+                json!({"commitInfo": {
+                    "timestamp": time, "inCommitTimestamp": time, "operation": "WRITE",
+                }}),
+                json!({"add": {
+                    "path": file, "partitionValues": {}, "size": 1, "modificationTime": time,
+                    "dataChange": true,
+                }}),
+            ]
+        };
+        let mut first = commit(0, "0.parquet");
+        first.push(json!({"protocol": {
+            "minReaderVersion": 3,
+            "minWriterVersion": 7,
+            "readerFeatures": ["catalogManaged", "vacuumProtocolCheck"],
+            "writerFeatures": ["catalogManaged", "vacuumProtocolCheck", "inCommitTimestamp"],
+        }}));
+        first.push(metadata_action(
+            json!({"delta.enableInCommitTimestamps": "true"}),
+        ));
+        write_commits(
+            directory.path(),
+            &[first, commit(1, "1.parquet"), commit(2, "2.parquet")],
+        );
+        // The commit of version 3 is only in the catalog.
+        let log = directory.path().join("_delta_log");
+        let staged = "00000000000000000003.0a4cf0a2-3f6c-4e3e-9a55-6f0a5c0f8c11.json";
+        std::fs::create_dir(log.join("_staged_commits"))?;
+        let actions = commit(3, "3.parquet").into_iter();
+        let content = actions.map(|action| action.to_string()).join("\n");
+        std::fs::write(log.join("_staged_commits").join(staged), &content)?;
+
+        let url = Url::from_directory_path(directory.path().canonicalize()?).unwrap();
+        let table = crate::DeltaTableBuilder::from_url(url.clone())?.build()?;
+        let store = CatalogManagedTestStore::new(table.log_store());
+        let answer = |max_version, log_tail| {
+            *store.catalog_tail.lock().unwrap() = Some(CatalogLogTail {
+                log_tail,
+                max_version,
+            });
+        };
+        answer(2, vec![]);
+        let mut snapshot = EagerSnapshot::try_new(store.as_ref(), None).await?;
+        assert_eq!(snapshot.version(), 2);
+
+        // A second read of the published commits would fail now.
+        for version in 0..3 {
+            let path = log.join(format!("{version:020}.json"));
+            std::fs::rename(&path, path.with_extension("kept"))?;
+            std::fs::write(&path, "not a commit")?;
+        }
+        let size = content.len() as u64;
+        answer(3, vec![LogPath::staged_commit(url, staged, 3, size)?]);
+        store.catalog_requests.store(0, Ordering::SeqCst);
+        for target in [Some(3), None] {
+            let mut snapshot = snapshot.clone();
+            snapshot.update(store.as_ref(), target).await?;
+            assert_eq!(snapshot.version(), 3);
+            assert_eq!(
+                paths(&snapshot),
+                ["0.parquet", "1.parquet", "2.parquet", "3.parquet"]
+            );
+        }
+        assert_eq!(store.catalog_requests.load(Ordering::SeqCst), 2);
+
+        // The catalog has gone back to an older version, so the table is loaded again.
+        for version in 0..3 {
+            let path = log.join(format!("{version:020}.json"));
+            std::fs::rename(path.with_extension("kept"), &path)?;
+        }
+        answer(1, vec![]);
+        assert!(snapshot.update(store.as_ref(), Some(1)).await.is_err());
+        snapshot.update(store.as_ref(), None).await?;
+        assert_eq!(snapshot.version(), 1);
+        assert_eq!(paths(&snapshot), ["0.parquet", "1.parquet"]);
         Ok(())
     }
 }

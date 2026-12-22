@@ -1,5 +1,5 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use delta_kernel::Engine;
@@ -15,6 +15,9 @@ use crate::{DeltaResult, DeltaTable, DeltaTableError};
 pub(crate) struct CatalogManagedTestStore {
     inner: LogStoreRef,
     pub(crate) fail_catalog_tail: AtomicBool,
+    /// The answer of the catalog, and how often it was asked.
+    pub(crate) catalog_tail: Mutex<Option<CatalogLogTail>>,
+    pub(crate) catalog_requests: AtomicUsize,
     pub(crate) fail_publish: AtomicBool,
     pub(crate) published_up_to: AtomicI64,
 }
@@ -24,6 +27,8 @@ impl CatalogManagedTestStore {
         Arc::new(Self {
             inner,
             fail_catalog_tail: AtomicBool::new(false),
+            catalog_tail: Mutex::default(),
+            catalog_requests: AtomicUsize::new(0),
             fail_publish: AtomicBool::new(false),
             published_up_to: AtomicI64::new(-1),
         })
@@ -48,7 +53,8 @@ impl LogStore for CatalogManagedTestStore {
         if self.fail_catalog_tail.load(Ordering::SeqCst) {
             return Err(DeltaTableError::Generic("catalog unavailable".to_string()));
         }
-        Ok(None)
+        self.catalog_requests.fetch_add(1, Ordering::SeqCst);
+        Ok(self.catalog_tail.lock().unwrap().clone())
     }
 
     fn is_catalog_managed(&self) -> bool {
