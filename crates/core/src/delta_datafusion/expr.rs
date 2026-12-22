@@ -370,7 +370,7 @@ pub(crate) fn parse_column_name(
             return err;
         }
         let message = match err {
-            DeltaTableError::Generic(message) => message,
+            DeltaTableError::DataFusion { source } => source.to_string(),
             err => err.to_string(),
         };
         DeltaTableError::generic(format!(

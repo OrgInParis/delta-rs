@@ -126,11 +126,7 @@ impl From<DataFusionError> for DeltaTableError {
             DataFusionError::IoError(source) => DeltaTableError::Io { source },
             DataFusionError::ObjectStore(source) => DeltaTableError::from(*source),
             DataFusionError::ParquetError(source) => DeltaTableError::from(*source),
-            // Preserve the typed cause across execution-plan boundaries. In
-            // particular, validation streams return External(InvalidData),
-            // often wrapped in Context/Shared by DataFusion. Rendering here
-            // erased the distinction between invalid input and broken state.
-            _ => DeltaTableError::GenericError {
+            _ => DeltaTableError::DataFusion {
                 source: Box::new(err),
             },
         }

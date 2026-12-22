@@ -198,6 +198,16 @@ pub enum DeltaTableError {
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
 
+    /// A failure of the query engine for which there is no other variant. A plan can wrap an
+    /// error of this crate, such as [`DeltaTableError::InvalidData`], more than once. The chain
+    /// of sources leads to it.
+    #[cfg(feature = "datafusion")]
+    #[error("Generic DeltaTable error: {source}")]
+    DataFusion {
+        /// The error of the query engine.
+        source: Box<datafusion::error::DataFusionError>,
+    },
+
     #[error("Kernel: {source}")]
     Kernel {
         #[from]
