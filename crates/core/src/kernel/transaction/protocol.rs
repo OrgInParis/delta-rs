@@ -262,29 +262,6 @@ impl ProtocolChecker {
         Ok(())
     }
 
-    /// Check the domain metadata actions of a commit.
-    ///
-    /// The table must list the `domainMetadata` writer feature, and a commit may hold at most one
-    /// action for a domain, see
-    /// <https://github.com/delta-io/delta/blob/master/PROTOCOL.md#domain-metadata>.
-    fn check_domain_metadata(
-        &self,
-        snapshot: &EagerSnapshot,
-        actions: &[Action],
-    ) -> Result<(), TransactionError> {
-        let mut domains = HashSet::new();
-        for action in actions {
-            if let Action::DomainMetadata(metadata) = action
-                && !domains.insert(metadata.domain.as_str())
-            {
-                return Err(TransactionError::ConflictingDomainMetadata {
-                    domain: metadata.domain.clone(),
-                });
-            }
-        }
-        self.check_can_write_feature(snapshot, !domains.is_empty(), TableFeature::DomainMetadata)
-    }
-
     pub fn can_commit(
         &self,
         snapshot: &dyn TableReference,
@@ -292,7 +269,6 @@ impl ProtocolChecker {
         operation: &DeltaOperation,
     ) -> Result<(), TransactionError> {
         self.can_write_to(snapshot)?;
-        self.check_domain_metadata(snapshot.eager_snapshot(), actions)?;
 
         // https://github.com/delta-io/delta/blob/master/PROTOCOL.md#append-only-tables
         let append_only_enabled = if snapshot.protocol().min_writer_version() < 2 {

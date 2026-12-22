@@ -73,7 +73,7 @@
 //!       │                               │
 //!       └───────────────────────────────┘
 //!</pre>
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -466,10 +466,43 @@ fn assign_commit_info_metadata(
     commit_info.info = app_metadata.clone();
 }
 
-fn has_in_commit_timestamp_feature(protocol: &Protocol) -> bool {
+fn has_writer_feature(protocol: &Protocol, feature: &TableFeature) -> bool {
     protocol
         .writer_features()
-        .is_some_and(|features| features.contains(&TableFeature::InCommitTimestamp))
+        .is_some_and(|features| features.contains(feature))
+}
+
+/// Check the domain metadata of a commit.
+///
+/// The table must have the `domainMetadata` writer feature once the commit is done, and a commit
+/// can hold one action for each domain, see
+/// <https://github.com/delta-io/delta/blob/master/PROTOCOL.md#domain-metadata>.
+fn check_domain_metadata(
+    actions: &[Action],
+    table_data: Option<&dyn TableReference>,
+) -> Result<(), TransactionError> {
+    let mut protocol = table_data.map(|table| table.protocol());
+    let mut domains = HashSet::new();
+    for action in actions {
+        if let Action::Protocol(new) = action {
+            protocol = Some(new);
+        } else if let Action::DomainMetadata(metadata) = action
+            && !domains.insert(metadata.domain.as_str())
+        {
+            return Err(TransactionError::ConflictingDomainMetadata {
+                domain: metadata.domain.clone(),
+            });
+        }
+    }
+    let has_feature =
+        protocol.is_some_and(|table| has_writer_feature(table, &TableFeature::DomainMetadata));
+    if domains.is_empty() || has_feature {
+        Ok(())
+    } else {
+        Err(TransactionError::TableFeaturesRequired(
+            TableFeature::DomainMetadata,
+        ))
+    }
 }
 
 /// Populate `commitInfo.inCommitTimestamp` when the table has the `InCommitTimestamp` writer
@@ -478,10 +511,15 @@ fn has_in_commit_timestamp_feature(protocol: &Protocol) -> bool {
 ///
 /// The commit that creates a table, or adds the feature to it, carries the protocol itself.
 fn maybe_set_in_commit_timestamp(data: &mut CommitData, table_data: Option<&dyn TableReference>) {
-    let has_ict = table_data.is_some_and(|table| has_in_commit_timestamp_feature(table.protocol()))
-        || data.actions.iter().any(|action| {
-            matches!(action, Action::Protocol(protocol) if has_in_commit_timestamp_feature(protocol))
-        });
+    let committed = data.actions.iter().filter_map(|action| match action {
+        Action::Protocol(protocol) => Some(protocol),
+        _ => None,
+    });
+    let has_ict = table_data
+        .map(|table| table.protocol())
+        .into_iter()
+        .chain(committed)
+        .any(|protocol| has_writer_feature(protocol, &TableFeature::InCommitTimestamp));
     if !has_ict {
         return;
     }
@@ -829,6 +867,7 @@ impl<'a> PreCommit<'a> {
             if let Some(table_reference) = this.table_data {
                 PROTOCOL.can_commit(table_reference, &this.data.actions, &this.data.operation)?;
             }
+            check_domain_metadata(&this.data.actions, this.table_data)?;
 
             let log_entry = this.data.get_bytes()?;
 
