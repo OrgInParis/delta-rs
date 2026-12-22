@@ -582,8 +582,8 @@ impl ExecutionPlan for DeltaScanExec {
         }
     }
 
-    /// Narrow the scan to the struct fields that the projection reads, see
-    /// [`narrow`](super::narrow). The projection itself stays above the scan.
+    /// Narrow the scan to the struct fields that the projection and the filter of the scan read,
+    /// see [`narrow`](super::narrow). The projection itself stays above the scan.
     ///
     /// The scan stays as it is if the table maps column names, because the names in the files
     /// then differ from those in the projection, and if it retains a row index. It also stays if
@@ -602,7 +602,10 @@ impl ExecutionPlan for DeltaScanExec {
         if self.scan_plan.contract.retained_row_index_field().is_some() {
             return Ok(None);
         }
-        let Some(access) = narrow::access_of(projection.expr(), &self.schema()) else {
+        let Some((config, parquet)) = narrow::parquet_input(&self.input) else {
+            return Ok(None);
+        };
+        let Some(access) = narrow::access_of(projection.expr(), &self.schema(), parquet) else {
             return Ok(None);
         };
         let reads_field_of_added_column = access.iter().any(|(name, column)| {
@@ -619,9 +622,7 @@ impl ExecutionPlan for DeltaScanExec {
         let Some(narrowed) = self.scan_plan.narrowed(&access)? else {
             return Ok(None);
         };
-        let Some(input) = narrow::narrowed_parquet_input(&self.input, &narrowed)? else {
-            return Ok(None);
-        };
+        let input = narrow::narrowed_parquet_input(config, parquet, &narrowed);
         let scan = Self::new(
             Arc::new(narrowed),
             input,

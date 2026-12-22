@@ -6,6 +6,10 @@
 //! expression adapter then casts the struct of each file to the narrower one, and the Parquet
 //! reader decodes only the leaves that the cast keeps.
 //!
+//! The filter that the Parquet source evaluates counts as a reader too. DataFusion ignores a filter
+//! on a field that the read schema does not have, and the scan would return rows that the filter
+//! excludes.
+//!
 //! The transform of the kernel passes fields that it does not name through, so it can run on a
 //! narrower struct. Its input and output schemas are narrowed in the same way.
 //!
@@ -23,7 +27,7 @@ use datafusion::physical_plan::projection::ProjectionExpr;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
-use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
+use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use datafusion_datasource::source::DataSourceExec;
 use delta_kernel::schema::{DataType as KernelDataType, StructField, StructType};
 
@@ -62,11 +66,19 @@ impl FieldAccess {
 /// The columns that a projection reads, by name.
 pub(crate) type ColumnAccess = BTreeMap<String, FieldAccess>;
 
-/// What `expressions` read of `input`, or `None` if they read each column as a whole.
-pub(crate) fn access_of(expressions: &[ProjectionExpr], input: &Schema) -> Option<ColumnAccess> {
+/// What `expressions` read of `input`, and the filter of `source` of its own columns. `None` if
+/// they read each column as a whole.
+pub(crate) fn access_of(
+    expressions: &[ProjectionExpr],
+    input: &Schema,
+    source: &ParquetSource,
+) -> Option<ColumnAccess> {
     let mut access = ColumnAccess::new();
     for projection in expressions {
         collect(&projection.expr, input, &mut access);
+    }
+    if let Some(filter) = source.filter() {
+        collect(&filter, source.table_schema().table_schema(), &mut access);
     }
     access
         .values()
@@ -224,18 +236,22 @@ fn kernel_error(error: delta_kernel::KernelError) -> DataFusionError {
     DataFusionError::External(Box::new(error))
 }
 
-/// `input` with the read schema of the narrowed `plan`. `None` if it is not a single Parquet
-/// source, as in a scan of several object stores.
-pub(crate) fn narrowed_parquet_input(
+/// The Parquet source that `input` consists of. `None` for another plan, as in a scan of several
+/// object stores.
+pub(crate) fn parquet_input(
     input: &Arc<dyn ExecutionPlan>,
+) -> Option<(&FileScanConfig, &ParquetSource)> {
+    input
+        .downcast_ref::<DataSourceExec>()?
+        .downcast_to_file_source::<ParquetSource>()
+}
+
+/// The Parquet source of `config` with the read schema of the narrowed `plan`.
+pub(crate) fn narrowed_parquet_input(
+    config: &FileScanConfig,
+    parquet: &ParquetSource,
     plan: &KernelScanPlan,
-) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    let Some(source_exec) = input.downcast_ref::<DataSourceExec>() else {
-        return Ok(None);
-    };
-    let Some((config, parquet)) = source_exec.downcast_to_file_source::<ParquetSource>() else {
-        return Ok(None);
-    };
+) -> Arc<dyn ExecutionPlan> {
     // Delta checks non-null nested fields when it writes. The files need not repeat it, so the
     // read schema relaxes it here as in `get_read_plan`.
     let read_schema = Arc::new(relax_schema_nested_nullability(&plan.parquet_read_schema));
@@ -248,7 +264,7 @@ pub(crate) fn narrowed_parquet_input(
     let config = FileScanConfigBuilder::from(config.clone())
         .with_source(Arc::new(source))
         .build();
-    Ok(Some(DataSourceExec::from_data_source(config)))
+    DataSourceExec::from_data_source(config)
 }
 
 /// `source` over another table schema and predicate, with the same options and reader factory.
@@ -273,80 +289,4 @@ pub(super) fn with_table_schema(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn person() -> Schema {
-        Schema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new(
-                "properties",
-                DataType::Struct(Fields::from(vec![
-                    Field::new("name", DataType::Utf8, true),
-                    Field::new("age", DataType::Int64, true),
-                    Field::new(
-                        "address",
-                        DataType::Struct(Fields::from(vec![
-                            Field::new("city", DataType::Utf8, true),
-                            Field::new("zip", DataType::Utf8, true),
-                        ])),
-                        true,
-                    ),
-                ])),
-                false,
-            ),
-        ])
-    }
-
-    fn access(paths: &[&[&str]]) -> ColumnAccess {
-        let mut access = ColumnAccess::new();
-        for path in paths {
-            access
-                .entry("properties".to_owned())
-                .or_insert_with(|| FieldAccess::Fields(BTreeMap::new()))
-                .record(path);
-        }
-        access
-    }
-
-    #[test]
-    fn a_struct_is_pruned_to_the_fields_read() {
-        let narrowed = narrow_arrow_schema(&person(), &access(&[&["name"], &["address", "city"]]));
-        let DataType::Struct(fields) = narrowed.field(1).data_type() else {
-            panic!("properties stays a struct");
-        };
-        let names: Vec<&str> = fields.iter().map(|field| field.name().as_str()).collect();
-        assert_eq!(names, vec!["name", "address"]);
-        let DataType::Struct(address) = fields[1].data_type() else {
-            panic!("address stays a struct");
-        };
-        assert_eq!(address.len(), 1);
-        assert_eq!(address[0].name(), "city");
-        assert_eq!(
-            narrowed.field(0),
-            person().field(0),
-            "an unnamed column is untouched"
-        );
-    }
-
-    #[test]
-    fn a_whole_read_and_an_unknown_field_keep_the_struct() {
-        let mut whole = ColumnAccess::new();
-        whole.insert("properties".to_owned(), FieldAccess::Whole);
-        assert_eq!(narrow_arrow_schema(&person(), &whole), person());
-        assert_eq!(
-            narrow_arrow_schema(&person(), &access(&[&["missing"]])),
-            person()
-        );
-    }
-
-    #[test]
-    fn a_whole_read_absorbs_a_field_read() {
-        let mut field = FieldAccess::Fields(BTreeMap::new());
-        field.record(&["name"]);
-        field.record(&[]);
-        assert_eq!(field, FieldAccess::Whole);
-        field.record(&["age"]);
-        assert_eq!(field, FieldAccess::Whole);
-    }
-}
+mod tests;
