@@ -72,6 +72,7 @@ use uuid::Uuid;
 /// How a write produces its files, in this process or through a [`execution::WriteExecutor`].
 pub mod execution;
 pub(crate) mod generated_columns;
+mod lanes;
 pub(crate) mod metrics;
 pub mod physical;
 mod plan;

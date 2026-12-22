@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 
@@ -12,7 +13,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, Partitioning, SendableRecordBatchStream,
-    execute_stream_partitioned,
+    execute_stream, execute_stream_partitioned,
 };
 use delta_kernel::table_configuration::TableConfiguration;
 use futures::StreamExt as _;
@@ -31,6 +32,7 @@ use crate::errors::DeltaResult;
 use crate::kernel::{Action, Add, AddCDCFile};
 use crate::logstore::{LogStore, ObjectStoreRef};
 use crate::operations::cdc::CDC_COLUMN_NAME;
+use crate::operations::write::lanes::{LaneLimits, WriterLanes};
 
 /// Error message used when a worker's `send` fails because the writer task has
 /// already closed the channel (e.g. the writer errored). It is recognised by
@@ -749,38 +751,86 @@ pub(crate) async fn write_streams_with_capacity(
     ))
 }
 
-/// Spread the rows of `plan` evenly over at most `DELTARS_MAX_CONCURRENT_WRITERS` streams,
-/// each with its own writer. A plan with a single stream is returned unchanged.
+/// The lanes for the rows of `plan`: the single `partition` that this process was given, or all.
 ///
-/// The rows are not hashed by the table's partition columns. Any writer can take any mix of
-/// partition values, because [`DeltaWriter`] splits each batch by value. A hash would send all
-/// rows of one value to one writer, so a table with two values would keep two writers busy, no
-/// matter how many streams there are. The price is that every stream can write a file per value.
-fn repartition_for_writers(plan: Arc<dyn ExecutionPlan>) -> DeltaResult<Arc<dyn ExecutionPlan>> {
-    let original_count = plan.output_partitioning().partition_count();
-
-    if original_count <= 1 {
-        return Ok(plan);
-    }
-
-    let num_partitions = original_count.min(max_concurrent_writers());
-    Ok(Arc::new(RepartitionExec::try_new(
-        plan,
-        Partitioning::RoundRobinBatch(num_partitions),
-    )?))
-}
-
-/// One stream per writer: the single `partition` that this process was given, or all rows of
-/// `plan`, spread evenly.
-fn writer_streams(
+/// Rows of a partitioned table are hashed by its partition columns first, so that each value goes to
+/// one input. A value then gets a file from more than one writer only if the table has too few values
+/// to keep all writers busy.
+fn writer_lanes(
     context: Arc<TaskContext>,
     plan: Arc<dyn ExecutionPlan>,
     partition: Option<usize>,
-) -> DeltaResult<Vec<SendableRecordBatchStream>> {
-    Ok(match partition {
+    partition_columns: &[String],
+    target_file_size: Option<NonZeroU64>,
+) -> DeltaResult<WriterLanes> {
+    let lanes = match partition {
+        Some(_) => 1,
+        None => plan
+            .output_partitioning()
+            .partition_count()
+            .min(max_concurrent_writers()),
+    };
+    let inputs = match partition {
         Some(partition) => vec![plan.execute(partition, context)?],
-        None => execute_stream_partitioned(repartition_for_writers(plan)?, context)?,
-    })
+        None if lanes > 1 && !partition_columns.is_empty() => {
+            let schema = plan.schema();
+            let values = partition_columns
+                .iter()
+                .map(|name| physical_col(name, &schema))
+                .collect::<Result<Vec<_>, _>>()?;
+            let plan = RepartitionExec::try_new(plan, Partitioning::Hash(values, lanes))?;
+            execute_stream_partitioned(Arc::new(plan), context)?
+        }
+        None => vec![execute_stream(plan, context)?],
+    };
+    let limits = LaneLimits {
+        lanes,
+        bytes_per_lane: target_file_size
+            .map(|size| usize::try_from(size.get()).unwrap_or(usize::MAX)),
+        // All inputs together hold the batches of one budget.
+        queued_batches: writer_batch_concurrency() / inputs.len().max(1),
+    };
+    Ok(WriterLanes::new(inputs, limits))
+}
+
+/// Write each lane with `write`, which returns the actions for its files and its time in
+/// milliseconds. The first error stops all writers.
+async fn write_lanes<W, F>(
+    mut lanes: WriterLanes,
+    write: W,
+) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)>
+where
+    W: Fn(SendableRecordBatchStream) -> F,
+    F: Future<Output = DeltaResult<(Vec<Action>, u64)>> + Send + 'static,
+{
+    let start = std::time::Instant::now();
+    let mut writers = JoinSet::new();
+    let mut actions = Vec::new();
+    // The writers run at the same time, so the slowest one gives the time of the write.
+    let mut write_time_ms = 0;
+    let mut has_lanes = true;
+    while has_lanes || !writers.is_empty() {
+        tokio::select! {
+            lane = lanes.next(), if has_lanes => match lane? {
+                Some(lane) => {
+                    writers.spawn(write(lane));
+                }
+                None => has_lanes = false,
+            },
+            Some(written) = writers.join_next() => {
+                let (files, time_ms) = written.map_err(|error| {
+                    DeltaTableError::Generic(format!("writer task join error: {error}"))
+                })??;
+                actions.extend(files);
+                write_time_ms = write_time_ms.max(time_ms);
+            }
+        }
+    }
+    let metrics = WriteExecutionPlanMetrics {
+        scan_time_ms: (start.elapsed().as_millis() as u64).saturating_sub(write_time_ms),
+        write_time_ms,
+    };
+    Ok((actions, metrics))
 }
 
 async fn write_data_plan(
@@ -798,63 +848,26 @@ async fn write_data_plan(
     } = sink_config;
     let (plan, partition_columns, random_prefix_length) =
         apply_column_mapping_to_plan(plan, partition_columns, &column_mapping)?;
+    let lanes = writer_lanes(
+        context,
+        plan.clone(),
+        partition,
+        &partition_columns,
+        props.target_file_size(),
+    )?;
     let config = WriterConfig::new(plan.schema().clone(), partition_columns, props)
         .with_random_prefix_length(random_prefix_length);
-
-    // Also an unpartitioned table is written by one writer per stream. A single writer for all
-    // streams would limit the whole write to what its slowest column encodes.
-    let partition_streams = writer_streams(context, plan, partition)?;
-    let scan_start = std::time::Instant::now();
-
-    // Split the global in-flight batch budget across the concurrent per-partition
-    // drains, so total buffering stays bounded by `writer_batch_concurrency()`
-    // regardless of the partition count.
-    let per_partition_capacity =
-        (writer_batch_concurrency() / partition_streams.len().max(1)).max(1);
-
-    let mut join_set = JoinSet::new();
-    for stream in partition_streams {
+    write_lanes(lanes, |lane| {
         let store = object_store.clone();
         let config = config.clone();
-        join_set.spawn(async move {
-            // Each partition drains through its own producer/consumer writer, so scan
-            // and parquet encode+upload overlap within the partition (and across
-            // partitions via the JoinSet).
-            let (adds, metrics) =
-                write_streams_with_capacity(vec![stream], store, config, per_partition_capacity)
-                    .await?;
-            Ok::<(Vec<Add>, u64), DeltaTableError>((adds, metrics.write_time_ms))
-        });
-    }
-
-    let mut all_adds = Vec::new();
-    // Writers run in parallel, so wall-clock write time is the slowest task
-    let mut max_write_ms: u64 = 0;
-    while let Some(join_res) = join_set.join_next().await {
-        let result = join_res
-            .map_err(|e| DeltaTableError::Generic(format!("writer task join error: {e}")))?;
-        match result {
-            Ok((adds, write_ms)) => {
-                all_adds.extend(adds);
-                max_write_ms = max_write_ms.max(write_ms);
-            }
-            Err(e) => {
-                join_set.abort_all();
-                return Err(e);
-            }
+        async move {
+            // The batches that wait are in the lane already.
+            let (adds, metrics) = write_streams_with_capacity(vec![lane], store, config, 1).await?;
+            let actions = adds.into_iter().map(Action::Add).collect();
+            Ok((actions, metrics.write_time_ms))
         }
-    }
-
-    let scan_elapsed = scan_start.elapsed().as_millis() as u64;
-    let scan_time_ms = scan_elapsed.saturating_sub(max_write_ms);
-
-    let metrics = WriteExecutionPlanMetrics {
-        scan_time_ms,
-        write_time_ms: max_write_ms,
-    };
-
-    let actions = all_adds.into_iter().map(Action::Add).collect::<Vec<_>>();
-    Ok((actions, metrics))
+    })
+    .await
 }
 
 /// Split a CDC-unioned batch into (normal-write rows, cdf rows) using Arrow compute,
@@ -954,7 +967,8 @@ async fn write_cdc_plan(
     let cdf_schema = plan.schema().clone();
 
     // One budget for both destinations of a change-data write.
-    let upload_budget = UploadBudget::for_write(props.target_file_size());
+    let target_file_size = props.target_file_size();
+    let upload_budget = UploadBudget::for_write(target_file_size);
     let normal_config = WriterConfig::new(
         write_schema.clone(),
         partition_columns.clone(),
@@ -1084,22 +1098,20 @@ async fn write_cdc_plan(
         return Ok((actions, metrics));
     }
 
-    let partition_streams = writer_streams(context, plan, partition)?;
-    let scan_start = std::time::Instant::now();
-    let mut join_set = JoinSet::new();
-
-    for mut stream in partition_streams {
-        let store = object_store.clone();
-        let cdf_store: ObjectStoreRef = cdf_store.clone();
-        let normal_config = normal_config.clone();
-        let cdf_config = cdf_config.clone();
-
-        join_set.spawn(async move {
-            let mut normal_writer = DeltaWriter::new(store, normal_config);
-            let mut cdf_writer = DeltaWriter::new(cdf_store, cdf_config);
+    let lanes = writer_lanes(
+        context,
+        plan,
+        partition,
+        &partition_columns,
+        target_file_size,
+    )?;
+    write_lanes(lanes, |mut lane| {
+        let mut normal_writer = DeltaWriter::new(object_store.clone(), normal_config.clone());
+        let mut cdf_writer = DeltaWriter::new(cdf_store.clone(), cdf_config.clone());
+        async move {
             let mut write_ms: u64 = 0;
 
-            while let Some(maybe_batch) = stream.next().await {
+            while let Some(maybe_batch) = lane.next().await {
                 let batch = maybe_batch?;
                 let (normal_batch, cdf_batch) = split_cdc_batch(&batch)?;
 
@@ -1111,36 +1123,13 @@ async fn write_cdc_plan(
 
             let normal_adds = normal_writer.close().await?;
             let cdf_adds = cdf_writer.close().await?;
-            Ok::<(Vec<Add>, Vec<Add>, u64), DeltaTableError>((normal_adds, cdf_adds, write_ms))
-        });
-    }
-
-    let mut all_actions = Vec::new();
-    // Writers run in parallel, so wall-clock write time is the slowest task
-    let mut max_write_ms: u64 = 0;
-    while let Some(join_res) = join_set.join_next().await {
-        let result = join_res
-            .map_err(|e| DeltaTableError::Generic(format!("writer task join error: {e}")))?;
-        match result {
-            Ok((normal_adds, cdf_adds, write_ms)) => {
-                all_actions.extend(normal_adds.into_iter().map(Action::Add));
-                all_actions.extend(cdf_adds.into_iter().map(add_cdc_file));
-                max_write_ms = max_write_ms.max(write_ms);
-            }
-            Err(e) => {
-                join_set.abort_all();
-                return Err(e);
-            }
+            let actions = normal_adds
+                .into_iter()
+                .map(Action::Add)
+                .chain(cdf_adds.into_iter().map(add_cdc_file))
+                .collect();
+            Ok((actions, write_ms))
         }
-    }
-
-    let scan_elapsed = scan_start.elapsed().as_millis() as u64;
-    let scan_time_ms = scan_elapsed.saturating_sub(max_write_ms);
-
-    let metrics = WriteExecutionPlanMetrics {
-        scan_time_ms,
-        write_time_ms: max_write_ms,
-    };
-
-    Ok((all_actions, metrics))
+    })
+    .await
 }
