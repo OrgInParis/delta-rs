@@ -3,17 +3,20 @@
 //! Each test compares such an operation with the same one in this process, and both with values
 //! that were worked out by hand.
 
-use arrow_array::{Int64Array, StringArray};
+use arrow_array::{Array, Int64Array, StringArray};
+use datafusion::catalog::memory::MemorySourceConfig;
 use datafusion::execution::SessionState;
 use datafusion::prelude::{DataFrame, SessionContext, col, lit};
+use object_store::memory::InMemory;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::*;
+use crate::datafile::DeltaWriterProperties;
 use crate::delta_datafusion::cdf::scan::DeltaCdfTableProvider;
 use crate::delta_datafusion::create_session;
-use crate::kernel::DataType as DeltaType;
+use crate::kernel::{Add, AddCDCFile, DataType as DeltaType, Remove};
 use crate::logstore::get_actions;
 use crate::protocol::SaveMode;
 use crate::test_utils::other_process::OtherProcess;
@@ -461,4 +464,210 @@ async fn an_error_of_the_other_process_keeps_its_type_and_leaves_the_table_uncha
         "{error}"
     );
     assert_eq!(table.log_store().get_latest_version(0).await.ok(), version);
+}
+
+/// The rows of `partitions` as a plan, and the settings of a write into `directory`.
+fn write_of(
+    directory: &TempDir,
+    partitions: &[Vec<RecordBatch>],
+    partition_columns: &[&str],
+) -> (Arc<dyn ExecutionPlan>, WriteSinkConfig) {
+    let schema = batch(&[]).schema();
+    let input = MemorySourceConfig::try_new_exec(partitions, schema, None).unwrap();
+    let config = WriteSinkConfig {
+        partition_columns: partition_columns.iter().map(ToString::to_string).collect(),
+        // A process writes to the store that it has itself for the table.
+        object_store: Arc::new(InMemory::new()),
+        store_root: Url::from_directory_path(directory.path().canonicalize().unwrap()).unwrap(),
+        props: DeltaWriterProperties::default(),
+        column_mapping: None,
+    };
+    (input, config)
+}
+
+/// The batches that `partition` of a distributed write returns in a new session.
+async fn results(write: &DeltaWriteExec, partition: usize) -> Result<Vec<RecordBatch>> {
+    write
+        .execute(partition, SessionContext::new().task_ctx())?
+        .try_collect()
+        .await
+}
+
+#[tokio::test]
+async fn the_actions_of_many_files_come_in_batches() {
+    let directory = tempfile::tempdir().unwrap();
+    let orders: Vec<Order> = (0..130).map(|id| (id, "north", Some(id))).collect();
+    let (input, config) = write_of(&directory, &[vec![batch(&orders)]], &["id"]);
+    let write = DeltaWriteExec::try_new(input, config, false).unwrap();
+
+    let batches = results(&write, 0).await.unwrap();
+
+    let sizes: Vec<_> = batches.iter().map(RecordBatch::num_rows).collect();
+    assert_eq!(sizes, [1, 128, 2]);
+    let mut ids = Vec::new();
+    for batch in &batches {
+        for action in decode_write_result(batch).unwrap().0 {
+            let Action::Add(file) = action else {
+                panic!("{action:?}");
+            };
+            assert!(directory.path().join(&file.path).exists(), "{}", file.path);
+            ids.push(file.partition_values["id"].clone().unwrap());
+        }
+    }
+    ids.sort_by_key(|id| id.parse::<i64>().unwrap());
+    let expected: Vec<_> = (0..130).map(|id: i64| id.to_string()).collect();
+    assert_eq!(ids, expected);
+}
+
+#[tokio::test]
+async fn each_partition_writes_its_own_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let rows = [vec![batch(&FIRST[..1])], vec![], vec![batch(&FIRST[1..])]];
+    let (input, config) = write_of(&directory, &rows, &[]);
+    let write = Arc::new(DeltaWriteExec::try_new(input, config, false).unwrap());
+    assert_eq!(write.properties().partitioning.partition_count(), 3);
+    assert_eq!(write.children().len(), 1);
+
+    let mut written = Vec::new();
+    for partition in 0..3 {
+        let batches = results(&write, partition).await.unwrap();
+        // The first batch has the times, and stands for a write without files.
+        let files: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| decode_write_result(batch).unwrap().0)
+            .collect();
+        assert_eq!(batches.len(), 1 + files.len());
+        written.push(match files.as_slice() {
+            [Action::Add(file)] => {
+                let stats = serde_json::from_str::<Value>(file.stats.as_deref().unwrap());
+                stats.unwrap()["numRecords"].as_u64().unwrap()
+            }
+            [] => 0,
+            files => panic!("{files:?}"),
+        });
+    }
+    assert_eq!(written, [1, 0, 3]);
+    let recompute = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
+    let error = write.replace_children(vec![], recompute).unwrap_err();
+    assert_eq!(
+        error.strip_backtrace(),
+        "Error during planning: DeltaWriteExec requires one input"
+    );
+}
+
+#[tokio::test]
+async fn a_process_without_the_store_of_the_table_writes_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let (input, mut config) = write_of(&directory, &[vec![batch(&FIRST)]], &[]);
+    config.store_root = Url::parse("s3://bucket/orders/").unwrap();
+    let write = DeltaWriteExec::try_new(input, config, false).unwrap();
+
+    let error = results(&write, 0).await.unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("No suitable object store found for s3://bucket/orders/"),
+        "{error}"
+    );
+}
+
+#[test]
+fn only_files_are_results_of_a_write() {
+    let results = |actions: &[&[u8]], times: (&[u64], &[u64])| {
+        RecordBatch::try_new(
+            result_schema(),
+            vec![
+                Arc::new(BinaryArray::from_iter_values(actions)),
+                Arc::new(UInt64Array::from(times.0.to_vec())),
+                Arc::new(UInt64Array::from(times.1.to_vec())),
+            ],
+        )
+        .unwrap()
+    };
+    let file = |action: Action| serde_json::to_vec(&action).unwrap();
+    let add = file(Action::Add(Add {
+        path: "a.parquet".into(),
+        ..Default::default()
+    }));
+    let change = file(Action::Cdc(AddCDCFile {
+        path: "_change_data/b.parquet".into(),
+        ..Default::default()
+    }));
+    let removal = file(Action::Remove(Remove {
+        path: "a.parquet".into(),
+        ..Default::default()
+    }));
+
+    let (actions, times) =
+        decode_write_result(&results(&[&add, &change], (&[3, 9], &[8, 2]))).unwrap();
+    let paths = actions.iter().map(|action| match action {
+        Action::Add(file) => file.path.as_str(),
+        Action::Cdc(file) => file.path.as_str(),
+        action => panic!("{action:?}"),
+    });
+    assert_eq!(
+        paths.collect::<Vec<_>>(),
+        ["a.parquet", "_change_data/b.parquet"]
+    );
+    assert_eq!((times.scan_time_ms, times.write_time_ms), (9, 8));
+
+    let one = (&[0][..], &[0][..]);
+    for (batch, reason) in [
+        (
+            results(&[&removal], one),
+            "Execution error: File writer returned a transaction action",
+        ),
+        (
+            batch(&FIRST),
+            "Execution error: Unexpected Delta writer result schema",
+        ),
+        (
+            results(&[b"{"], one),
+            "External error: EOF while parsing an object at line 1 column 1",
+        ),
+    ] {
+        let error = decode_write_result(&batch).err().unwrap();
+        assert_eq!(error.strip_backtrace(), reason);
+    }
+}
+
+/// The names of the columns in the files are those of the column mapping.
+#[tokio::test]
+async fn an_append_to_mapped_columns() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = Url::from_directory_path(directory.path().canonicalize().unwrap()).unwrap();
+    let table = DeltaTable::try_from_url(url)
+        .await
+        .unwrap()
+        .create()
+        .with_column("id", DeltaType::LONG, true, None)
+        .with_column("region", DeltaType::STRING, true, None)
+        .with_column("amount", DeltaType::LONG, true, None)
+        .with_partition_columns(["region"])
+        .with_configuration_property(TableProperty::ColumnMappingMode, Some("name"))
+        .await
+        .unwrap();
+    let process = Arc::new(OtherProcess::default());
+
+    let table = table
+        .write([batch(&FIRST)])
+        .with_session_state(Arc::new(process.session(1)))
+        .await
+        .unwrap();
+
+    let plans = process.plans.lock().unwrap().concat();
+    assert!(plans.contains("DeltaWriteExec"), "{plans}");
+    let written = Outcome::of(&table, Value::Null, false).await;
+    assert_eq!(
+        written.rows,
+        ["1 north 10", "2 north 20", "3 south 30", "4 south -"]
+    );
+    let entry = table.log_store().read_commit_entry(1).await.unwrap();
+    for action in get_actions(1, &entry.unwrap()).unwrap() {
+        if let Action::Add(file) = action {
+            let (column, _) = file.partition_values.iter().next().unwrap();
+            assert!(column.starts_with("col-"), "{file:?}");
+        }
+    }
 }

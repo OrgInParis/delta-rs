@@ -11,7 +11,7 @@ use arrow_schema::Schema;
 use delta_kernel::table_properties::DataSkippingNumIndexedCols;
 use parquet::{
     arrow::ArrowSchemaConverter,
-    basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel},
+    basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel},
     file::{
         metadata::{KeyValue, SortingColumn},
         properties::{
@@ -141,7 +141,8 @@ impl WriterSettings {
     }
 }
 
-/// Parquet's setters panic on zero limits, which the types exclude here.
+/// Parquet's setters panic on values that they refuse. The types here exclude zero limits, and
+/// [`ParquetSettings::restore`] checks the other values.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ParquetSettings {
     #[serde(with = "WriterVersionDef")]
@@ -318,7 +319,8 @@ impl ParquetSettings {
             chunking: properties
                 .content_defined_chunking()
                 .copied()
-                .map(ContentDefinedChunking),
+                .map(ContentDefinedChunking::try_new)
+                .transpose()?,
             columns,
         })
     }
@@ -353,7 +355,9 @@ impl ParquetSettings {
             .set_coerce_types(self.coerce_types)
             .set_write_row_group_number_distinct_values(self.distinct_counts)
             .set_write_path_in_schema(self.path_in_schema)
-            .set_content_defined_chunking(self.chunking.as_ref().map(|chunking| chunking.0));
+            .set_content_defined_chunking(
+                self.chunking.as_ref().map(ContentDefinedChunking::options),
+            );
         if let Some(rows) = self.batch_rows {
             builder = builder.set_write_batch_size(rows.get());
         }
@@ -375,7 +379,14 @@ impl ParquetSettings {
                 builder = builder.set_column_data_page_row_count_limit(path.clone(), rows.get());
             }
             if let Some(encoding) = &column.encoding {
-                builder = builder.set_column_encoding(path.clone(), encoding.parse()?);
+                let encoding = encoding.parse()?;
+                if matches!(
+                    encoding,
+                    Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
+                ) {
+                    return Err(invalid("a dictionary encoding cannot be a fallback"));
+                }
+                builder = builder.set_column_encoding(path.clone(), encoding);
             }
             if let Some((block_size, mini_blocks)) = column.delta_packing {
                 builder = builder.set_column_delta_binary_packed_encoder_options(
@@ -394,3 +405,6 @@ impl ParquetSettings {
         Ok(builder.build())
     }
 }
+
+#[cfg(test)]
+mod tests;

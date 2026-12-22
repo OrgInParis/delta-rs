@@ -3,15 +3,17 @@
 //! It never changes the transaction log. The operation builder owns the commit.
 use std::sync::Arc;
 
-use arrow_array::{Array, BinaryArray, RecordBatch, UInt64Array};
+use arrow::compute::max;
+use arrow_array::{BinaryArray, RecordBatch, UInt64Array, cast::AsArray, types::UInt64Type};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::{
     common::{DataFusionError, Result, tree_node::TreeNodeRecursion},
     execution::TaskContext,
     physical_expr::EquivalenceProperties,
     physical_plan::{
-        DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
-        PhysicalExpr, PlanProperties, SendableRecordBatchStream,
+        ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
+        ExecutionPlanProperties, Partitioning, PhysicalExpr, PlanProperties,
+        ReplaceChildrenOptions, SendableRecordBatchStream,
         execution_plan::{Boundedness, EmissionType},
         stream::RecordBatchStreamAdapter,
     },
@@ -143,9 +145,10 @@ impl ExecutionPlan for DeltaWriteExec {
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.input]
     }
-    fn with_new_children(
+    fn replace_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
+        _options: ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let [input]: [Arc<dyn ExecutionPlan>; 1] = children
             .try_into()
@@ -155,6 +158,15 @@ impl ExecutionPlan for DeltaWriteExec {
             self.config.clone(),
             self.contains_cdc,
         )))
+    }
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
     }
     fn apply_expressions(
         &self,
@@ -218,42 +230,20 @@ pub fn decode_write_result(
             "Unexpected Delta writer result schema".into(),
         ));
     }
-    let actions = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<BinaryArray>()
-        .ok_or_else(|| DataFusionError::Execution("Invalid Delta action array".into()))?;
-    let scans = batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .ok_or_else(|| DataFusionError::Execution("Invalid Delta scan time array".into()))?;
-    let writes = batch
-        .column(2)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .ok_or_else(|| DataFusionError::Execution("Invalid Delta write time array".into()))?;
-    if scans.null_count() != 0 || writes.null_count() != 0 {
-        return Err(DataFusionError::Execution(
-            "Null Delta writer timing".into(),
-        ));
-    }
-    let mut result = Vec::new();
-    for bytes in actions.iter().flatten() {
-        let action = serde_json::from_slice(bytes)
-            .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        if !matches!(&action, Action::Add(_) | Action::Cdc(_)) {
-            return Err(DataFusionError::Execution(
-                "File writer returned a transaction action".into(),
-            ));
-        }
-        result.push(action);
-    }
+    let actions = batch.column(0).as_binary::<i32>().iter().flatten();
+    let actions = actions.map(|bytes| match serde_json::from_slice(bytes) {
+        Ok(action @ (Action::Add(_) | Action::Cdc(_))) => Ok(action),
+        Ok(_) => Err(DataFusionError::Execution(
+            "File writer returned a transaction action".into(),
+        )),
+        Err(error) => Err(DataFusionError::External(Box::new(error))),
+    });
+    let longest = |column| max(batch.column(column).as_primitive::<UInt64Type>());
     Ok((
-        result,
+        actions.collect::<Result<_>>()?,
         WriteExecutionPlanMetrics {
-            scan_time_ms: scans.values().iter().copied().max().unwrap_or(0),
-            write_time_ms: writes.values().iter().copied().max().unwrap_or(0),
+            scan_time_ms: longest(1).unwrap_or_default(),
+            write_time_ms: longest(2).unwrap_or_default(),
         },
     ))
 }

@@ -41,18 +41,57 @@ pub(crate) fn validate_format_options(format_options: &HashMap<String, String>) 
 /// The content-defined chunking a table's `Metadata.format.options` enable, set on every
 /// data file the table is written with.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ContentDefinedChunking(#[serde(with = "CdcOptionsDef")] pub(crate) CdcOptions);
+#[serde(try_from = "ChunkSizes", into = "ChunkSizes")]
+pub(crate) struct ContentDefinedChunking(CdcOptions);
 
-/// The serde form of parquet's [`CdcOptions`].
+/// The serde form of [`ContentDefinedChunking`].
 #[derive(Serialize, Deserialize)]
-#[serde(remote = "CdcOptions")]
-struct CdcOptionsDef {
+struct ChunkSizes {
     min_chunk_size: usize,
     max_chunk_size: usize,
     norm_level: i32,
 }
 
+impl TryFrom<ChunkSizes> for ContentDefinedChunking {
+    type Error = DeltaTableError;
+
+    fn try_from(sizes: ChunkSizes) -> DeltaResult<Self> {
+        Self::try_new(CdcOptions {
+            min_chunk_size: sizes.min_chunk_size,
+            max_chunk_size: sizes.max_chunk_size,
+            norm_level: sizes.norm_level,
+        })
+    }
+}
+
+impl From<ContentDefinedChunking> for ChunkSizes {
+    fn from(chunking: ContentDefinedChunking) -> Self {
+        let options = chunking.options();
+        Self {
+            min_chunk_size: options.min_chunk_size,
+            max_chunk_size: options.max_chunk_size,
+            norm_level: options.norm_level,
+        }
+    }
+}
+
 impl ContentDefinedChunking {
+    /// Rejects chunk sizes that parquet cannot use, because parquet panics on them.
+    pub(crate) fn try_new(options: CdcOptions) -> DeltaResult<Self> {
+        if options.min_chunk_size == 0 || options.max_chunk_size <= options.min_chunk_size {
+            return Err(DeltaTableError::Generic(format!(
+                "Invalid content-defined chunking sizes: minChunkSize ({}) must be positive and \
+                 smaller than maxChunkSize ({})",
+                options.min_chunk_size, options.max_chunk_size
+            )));
+        }
+        Ok(Self(options))
+    }
+
+    pub(crate) fn options(&self) -> CdcOptions {
+        self.0
+    }
+
     /// The chunking `format_options` enable, or `None` when they do not. Invalid settings are
     /// rejected rather than replaced by defaults, and parquet panics on chunk sizes it cannot
     /// use. Settings this version does not know, e.g. from a newer writer, are ignored so they
@@ -80,14 +119,8 @@ impl ContentDefinedChunking {
                 _ => {}
             }
         }
-        if cdc.min_chunk_size == 0 || cdc.max_chunk_size <= cdc.min_chunk_size {
-            return Err(DeltaTableError::Generic(format!(
-                "Invalid content-defined chunking sizes: minChunkSize ({}) must be positive and \
-                 smaller than maxChunkSize ({})",
-                cdc.min_chunk_size, cdc.max_chunk_size
-            )));
-        }
-        Ok(enabled.then_some(Self(cdc)))
+        let chunking = Self::try_new(cdc)?;
+        Ok(enabled.then_some(chunking))
     }
 }
 

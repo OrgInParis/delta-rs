@@ -39,16 +39,11 @@ use crate::operations::{
     },
 };
 
+/// The first bytes of each payload. The version of the format and the operator follow.
 const MAGIC: &[u8] = b"DELTA-EXEC\0";
 
 /// Changes with every change of the format. Only the same version is decoded.
 const VERSION: u32 = 3;
-
-#[derive(Serialize, Deserialize)]
-struct Envelope {
-    version: u32,
-    operator: Operator,
-}
 
 #[derive(Serialize, Deserialize)]
 enum Operator {
@@ -84,14 +79,26 @@ enum Operator {
 }
 
 impl Operator {
-    fn into_bytes(self) -> Result<Vec<u8>> {
-        let envelope = Envelope {
-            version: VERSION,
-            operator: self,
-        };
-        let mut bytes = MAGIC.to_vec();
-        serde_json::to_writer(&mut bytes, &envelope).map_err(invalid)?;
+    fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = [MAGIC, &VERSION.to_le_bytes()].concat();
+        serde_json::to_writer(&mut bytes, self).map_err(invalid)?;
         Ok(bytes)
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let payload = bytes
+            .strip_prefix(MAGIC)
+            .ok_or_else(|| invalid("missing discriminator"))?;
+        let (version, operator) = payload
+            .split_first_chunk()
+            .ok_or_else(|| invalid("missing version"))?;
+        let version = u32::from_le_bytes(*version);
+        if version != VERSION {
+            return Err(invalid(format!(
+                "the plan has version {version} of the format, and this process has version {VERSION}"
+            )));
+        }
+        serde_json::from_slice(operator).map_err(invalid)
     }
 }
 
@@ -171,7 +178,7 @@ impl DeltaExecutionCodec {
                 plan.name()
             )));
         };
-        buf.extend(operator.into_bytes()?);
+        buf.extend(operator.to_bytes()?);
         Ok(())
     }
 
@@ -184,13 +191,7 @@ impl DeltaExecutionCodec {
         converter: &dyn PhysicalProtoConverterExtension,
         codec: &dyn PhysicalExtensionCodec,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let payload = buf
-            .strip_prefix(MAGIC)
-            .ok_or_else(|| invalid("missing discriminator"))?;
-        let envelope: Envelope = serde_json::from_slice(payload).map_err(invalid)?;
-        if envelope.version != VERSION {
-            return Err(invalid(format!("unsupported version {}", envelope.version)));
-        }
+        let operator = Operator::from_bytes(buf)?;
         let input = || match inputs {
             [input] => Ok(Arc::clone(input)),
             _ => Err(invalid("operator requires exactly one input")),
@@ -200,7 +201,7 @@ impl DeltaExecutionCodec {
             let node = PhysicalExprNode::decode(bytes).map_err(invalid)?;
             converter.proto_to_physical_expr(&node, schema, &context)
         };
-        Ok(match envelope.operator {
+        Ok(match operator {
             Operator::Scan(scan) => scan.restore(inputs, ctx)?,
             Operator::Cdf(_) if !inputs.is_empty() => {
                 return Err(invalid("CDF source has no relational children"));
@@ -286,7 +287,7 @@ pub(super) fn encode_data_scan(
 ) -> Result<PhysicalPlanNode> {
     Ok(PhysicalPlanNode {
         physical_plan_type: Some(PhysicalPlanType::Extension(PhysicalExtensionNode {
-            node: Operator::Scan(ScanTransport::of_data(scan)?).into_bytes()?,
+            node: Operator::Scan(ScanTransport::of_data(scan)?).to_bytes()?,
             inputs: vec![ctx.encode_child(&scan.portable_input()?)?],
             plan_name: None,
         })),
@@ -324,5 +325,254 @@ impl PhysicalExtensionCodec for DeltaExecutionCodec {
         converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         self.decode(buf, inputs, ctx, converter, self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field};
+    use datafusion::catalog::memory::MemorySourceConfig;
+    use datafusion::logical_expr::Operator as Comparison;
+    use datafusion::physical_expr::expressions::{binary, col, lit};
+    use datafusion::physical_plan::{collect, displayable, empty::EmptyExec};
+    use datafusion::prelude::SessionContext;
+    use datafusion_proto::physical_plan::DefaultPhysicalProtoConverter;
+
+    use crate::test_utils::other_process::transported;
+
+    /// Rows with the columns `id` and `file`.
+    fn input(ids: &[i64]) -> Arc<dyn ExecutionPlan> {
+        let files = ids.iter().map(|id| format!("file-{id}"));
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(ids.iter().copied())) as ArrayRef,
+            ),
+            ("file", Arc::new(StringArray::from_iter_values(files))),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).unwrap()
+    }
+
+    /// The node of another process that stands for `node`, after a check of what both show.
+    fn received<T: ExecutionPlan>(node: T) -> Arc<dyn ExecutionPlan> {
+        let node: Arc<dyn ExecutionPlan> = Arc::new(node);
+        let received = transported(Arc::clone(&node), &SessionContext::new()).unwrap();
+        assert!(received.is::<T>());
+        assert_eq!(received.schema(), node.schema());
+        assert_eq!(
+            displayable(received.as_ref()).indent(true).to_string(),
+            displayable(node.as_ref()).indent(true).to_string()
+        );
+        received
+    }
+
+    async fn run(plan: Arc<dyn ExecutionPlan>) -> Result<Vec<RecordBatch>> {
+        collect(plan, SessionContext::new().task_ctx()).await
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_is_named_in_another_process() {
+        let input = input(&[1, 9]);
+        // The columns of the check are nullable, and those of the table are not.
+        let schema = input.schema();
+        let fields = schema.fields().iter().map(|field| {
+            assert!(!field.is_nullable());
+            field.as_ref().clone().with_nullable(true)
+        });
+        let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+        let below = |limit: i64| {
+            let id = col("id", &input.schema()).unwrap();
+            binary(id, Comparison::Lt, lit(limit), &input.schema()).unwrap()
+        };
+        let checks = [("small", 8), ("tiny", 5), ("large", 100)].map(|(label, limit)| {
+            PhysicalValidationCheck {
+                expr: below(limit),
+                label: label.into(),
+            }
+        });
+        let validation = |limit| {
+            DataValidationExec::try_new(
+                Arc::clone(&input),
+                below(limit),
+                Some(Arc::clone(&schema)),
+                checks.to_vec(),
+            )
+            .unwrap()
+        };
+
+        let expected = run(Arc::new(validation(5))).await.unwrap_err().to_string();
+        let received_validation = received(validation(5));
+        assert_eq!(received_validation.schema(), schema);
+        let error = run(received_validation).await.unwrap_err().to_string();
+        assert_eq!(error, expected);
+        assert!(error.contains("small") && error.contains("tiny"), "{error}");
+        assert!(!error.contains("large"), "{error}");
+
+        // The combined check decides, and the single ones only name what failed.
+        let rows = run(received(validation(10))).await.unwrap();
+        assert_eq!(rows[0].num_rows(), 2);
+    }
+
+    #[tokio::test]
+    async fn mapped_columns_have_their_names_in_another_process() {
+        let input = input(&[1, 2]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("col-1", DataType::Int64, false),
+            Field::new("col-2", DataType::Utf8, false),
+        ]));
+        let mapping =
+            ColumnMappingExec::from_physical_schema(Arc::clone(&input), Arc::clone(&schema));
+
+        let rows = run(received(mapping.unwrap())).await.unwrap();
+
+        let expected = run(input).await.unwrap();
+        assert_eq!(rows[0].schema(), schema);
+        assert_eq!(rows[0].columns(), expected[0].columns());
+    }
+
+    #[test]
+    fn mapped_columns_need_one_name_for_each_column() {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let error = ColumnMappingExec::from_physical_schema(input(&[1]), schema).unwrap_err();
+        assert_eq!(
+            error.strip_backtrace(),
+            "Error during planning: column mapping transport changed field count"
+        );
+    }
+
+    #[test]
+    fn a_merge_barrier_keeps_its_identity() {
+        let input = input(&[1]);
+        let file = col("file", &input.schema()).unwrap();
+        let barrier = MergeBarrierExec::new(input, Arc::new("path".into()), Arc::clone(&file));
+        let id = barrier.observation_id();
+
+        let received = received(barrier);
+
+        let received = received.downcast_ref::<MergeBarrierExec>().unwrap();
+        let (column, expression) = received.transport_fields();
+        assert_eq!((column.as_str(), &expression), ("path", &file));
+        assert_eq!(received.observation_id(), id);
+    }
+
+    #[test]
+    fn a_merge_validation_keeps_its_columns() {
+        let input = input(&[1]);
+        let file = col("file", &input.schema()).unwrap();
+        let validation = MergeValidationExec::new(
+            input,
+            Arc::clone(&file),
+            Arc::new("path".into()),
+            Arc::new("ordinal".into()),
+        );
+
+        let received = received(validation);
+
+        let received = received.downcast_ref::<MergeValidationExec>().unwrap();
+        let (column, ordinal, expression) = received.transport_fields();
+        assert_eq!(
+            (column.as_str(), ordinal.as_str(), &expression),
+            ("path", "ordinal", &file)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_observer_counts_in_another_process() {
+        for (name, metric) in [
+            ("merge_source_count", "num_source_rows"),
+            ("merge_target_count", "num_target_rows"),
+            ("delete_source_count", "num_source_rows"),
+            ("delete_rescued_count", "num_source_rows"),
+            ("write_source_count", "num_source_rows"),
+        ] {
+            let function = observer_function(name).unwrap();
+            let observer = MetricObserverExec::new(name.into(), input(&[1, 2, 3]), function);
+            let id = observer.observation_id();
+
+            let received = received(observer);
+            run(Arc::clone(&received)).await.unwrap();
+
+            let received = received.downcast_ref::<MetricObserverExec>().unwrap();
+            assert_eq!(received.observation_id(), id);
+            let count = received.metrics().unwrap().sum_by_name(metric);
+            assert_eq!(count.map(|count| count.as_usize()), Some(3), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_known_operators_can_be_encoded() {
+        let encode = |plan: Arc<dyn ExecutionPlan>| {
+            let mut bytes = Vec::new();
+            let error = DeltaExecutionCodec
+                .try_encode(plan, &mut bytes, &DefaultPhysicalProtoConverter {})
+                .unwrap_err();
+            assert_eq!(bytes, b"");
+            error
+        };
+
+        let error = encode(Arc::new(EmptyExec::new(Arc::new(Schema::empty()))));
+        assert!(matches!(&error, DataFusionError::NotImplemented(_)));
+        assert_eq!(
+            error.strip_backtrace(),
+            "This feature is not implemented: Delta codec does not own EmptyExec"
+        );
+        let observer = MetricObserverExec::new("another".into(), input(&[1]), |_, _| {});
+        assert_eq!(
+            encode(Arc::new(observer)).strip_backtrace(),
+            "Error during planning: Delta physical transport: unknown native observer another"
+        );
+    }
+
+    fn decoding_error(bytes: &[u8], inputs: &[Arc<dyn ExecutionPlan>]) -> String {
+        DeltaExecutionCodec
+            .try_decode(
+                bytes,
+                inputs,
+                &SessionContext::new().task_ctx(),
+                &DefaultPhysicalProtoConverter {},
+            )
+            .unwrap_err()
+            .strip_backtrace()
+    }
+
+    #[test]
+    fn a_payload_of_another_format_is_refused() {
+        assert!(DeltaExecutionCodec::recognizes(b"DELTA-EXEC\0..."));
+        assert!(!DeltaExecutionCodec::recognizes(b"DELTA-EXEC"));
+
+        let other_version = [MAGIC, &2_u32.to_le_bytes(), b"{}"].concat();
+        let no_operator = [MAGIC, &VERSION.to_le_bytes(), b"{}"].concat();
+        for (bytes, reason) in [
+            (b"{}".as_slice(), "missing discriminator"),
+            (MAGIC, "missing version"),
+            (
+                &other_version,
+                "the plan has version 2 of the format, and this process has version 3",
+            ),
+            (&no_operator, "expected value at line 1 column 2"),
+        ] {
+            assert_eq!(
+                decoding_error(bytes, &[]),
+                format!("Error during planning: Delta physical transport: {reason}")
+            );
+        }
+    }
+
+    #[test]
+    fn an_operator_needs_its_input() {
+        let schema = input(&[1]).schema();
+        let bytes = Operator::ColumnMapping { schema }.to_bytes().unwrap();
+        for inputs in [vec![], vec![input(&[1]), input(&[2])]] {
+            assert_eq!(
+                decoding_error(&bytes, &inputs),
+                "Error during planning: Delta physical transport: operator requires exactly one \
+                 input"
+            );
+        }
     }
 }
