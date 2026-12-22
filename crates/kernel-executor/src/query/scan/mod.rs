@@ -44,6 +44,7 @@ use crate::ExecutorError;
 use crate::expressions::to_datafusion_scalar;
 use crate::io::storage::{group_by_store, to_partitioned_file};
 
+mod absent_fields;
 mod declared_type;
 pub mod expr_adapter;
 mod field_id;

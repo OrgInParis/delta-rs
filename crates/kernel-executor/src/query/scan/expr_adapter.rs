@@ -10,6 +10,7 @@ use datafusion_physical_expr_adapter::{
     DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter, PhysicalExprAdapterFactory,
 };
 
+use super::absent_fields::AbsentFieldsAdapter;
 use super::field_id::FieldIdAdapter;
 
 /// A [`PhysicalExprAdapterFactory`] that relaxes nested-field nullability on the
@@ -17,6 +18,9 @@ use super::field_id::FieldIdAdapter;
 ///
 /// If the logical schema carries parquet field ids, columns match by id, then by
 /// name, at every depth (`FieldIdAdapter`).
+///
+/// A struct can request only fields that the file does not have
+/// (`AbsentFieldsAdapter`).
 ///
 /// In Delta, `nullable = false` is a write-time invariant: engines such as Spark
 /// write parquet files whose nested fields are physically optional even when the
@@ -36,15 +40,19 @@ impl PhysicalExprAdapterFactory for DeltaPhysicalExprAdapterFactory {
         physical_file_schema: SchemaRef,
     ) -> Result<Arc<dyn PhysicalExprAdapter>> {
         let logical_file_schema = Arc::new(relax_schema_nested_nullability(&logical_file_schema));
-        match FieldIdAdapter::try_new(
+        if let Some(adapter) = FieldIdAdapter::try_new(
             Arc::clone(&logical_file_schema),
             Arc::clone(&physical_file_schema),
         ) {
-            Some(adapter) => Ok(Arc::new(adapter)),
-            None => {
-                DefaultPhysicalExprAdapterFactory.create(logical_file_schema, physical_file_schema)
-            }
+            return Ok(Arc::new(adapter));
         }
+        if let Some(adapter) = AbsentFieldsAdapter::try_new(
+            Arc::clone(&logical_file_schema),
+            Arc::clone(&physical_file_schema),
+        ) {
+            return Ok(Arc::new(adapter));
+        }
+        DefaultPhysicalExprAdapterFactory.create(logical_file_schema, physical_file_schema)
     }
 }
 
