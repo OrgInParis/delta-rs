@@ -304,6 +304,8 @@ pub struct OptimizeBuilder<'a> {
     max_deleted_rows_ratio: f64,
     /// Upper bound on the input bytes Z-ordered together in one bin
     z_order_max_input_bytes_per_bin: Option<NonZeroU64>,
+    /// Whether the catalog of a catalog-managed table permits this client to rewrite its files
+    has_catalog_permission: bool,
 }
 
 impl<'a> OptimizeBuilder<'a> {
@@ -325,6 +327,7 @@ impl<'a> OptimizeBuilder<'a> {
             session_fallback_policy: SessionFallbackPolicy::default(),
             max_deleted_rows_ratio: DEFAULT_MAX_DELETED_ROWS_RATIO,
             z_order_max_input_bytes_per_bin: None,
+            has_catalog_permission: false,
         }
     }
 
@@ -423,6 +426,17 @@ impl<'a> OptimizeBuilder<'a> {
         self
     }
 
+    /// Declare that the catalog of a catalog-managed table permits this client to optimize it.
+    ///
+    /// The Delta protocol prohibits maintenance of such a table unless its catalog permits it,
+    /// so without this permission optimize fails. Only the caller knows what the catalog permits:
+    /// nothing in the table or in the commit protocol tells it. The commit goes through the
+    /// catalog like any other. Other tables ignore this setting.
+    pub fn with_catalog_permission(mut self, is_permitted: bool) -> Self {
+        self.has_catalog_permission = is_permitted;
+        self
+    }
+
     /// Set the DataFusion session used for planning and execution.
     ///
     /// The provided `session` should wrap a concrete `datafusion::execution::context::SessionState`.
@@ -463,7 +477,7 @@ impl<'a> std::future::IntoFuture for OptimizeBuilder<'a> {
 
             let snapshot = resolve_snapshot(&this.log_store, this.snapshot.clone(), None).await?;
 
-            if this.log_store.is_catalog_managed() {
+            if this.log_store.is_catalog_managed() && !this.has_catalog_permission {
                 return Err(catalog_managed_maintenance_error("OPTIMIZE"));
             }
 
