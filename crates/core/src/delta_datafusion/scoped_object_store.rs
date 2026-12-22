@@ -24,6 +24,7 @@ use object_store::{
 use thiserror::Error;
 use url::Url;
 
+/// The base of the URLs that lead to a table's store inside this module.
 const ROUTING_ORIGIN: &str = "delta-scoped://registry/";
 const MAXIMUM_CONCURRENT_DELETES: usize = 10;
 const ROUTING_STORE_NAME: &str = "DeltaScopedObjectStore";
@@ -258,10 +259,19 @@ impl ObjectStore for TableScopedObjectStore {
     }
 }
 
+/// An object store registry that has a store for each registered path.
 #[derive(Debug, Default)]
 pub(super) struct ScopedObjectStoreRegistry {
     fallback: DataFusionObjectStoreRegistry,
     stores: DashMap<String, Arc<TableScopedObjectStore>>,
+}
+
+/// Whether `registry` is a [`ScopedObjectStoreRegistry`] or a wrapper around one.
+///
+/// A runtime shows its registry only as a trait object. So this asks for the store of
+/// [`ROUTING_ORIGIN`], which no other registry has.
+pub(super) fn keeps_table_stores(registry: &dyn ObjectStoreRegistry) -> bool {
+    Url::parse(ROUTING_ORIGIN).is_ok_and(|url| registry.get_store(&url).is_ok())
 }
 
 impl ObjectStoreRegistry for ScopedObjectStoreRegistry {
@@ -285,6 +295,9 @@ impl ObjectStoreRegistry for ScopedObjectStoreRegistry {
         let origin = origin_key(url);
         if let Some(router) = self.stores.get(&origin) {
             return Ok(Arc::clone(router.value()) as Arc<dyn ObjectStore>);
+        }
+        if url.as_str() == ROUTING_ORIGIN {
+            return Ok(Arc::new(TableScopedObjectStore::new(origin)));
         }
         self.fallback.get_store(url)
     }
@@ -374,5 +387,33 @@ mod tests {
 
         assert!(unregistered.is_err());
         assert!(cross_scope.is_err());
+    }
+
+    /// A registry of an application, which passes everything on.
+    #[derive(Debug)]
+    struct Wrapper(Arc<dyn ObjectStoreRegistry>);
+
+    impl ObjectStoreRegistry for Wrapper {
+        fn register_store(
+            &self,
+            url: &Url,
+            store: Arc<dyn ObjectStore>,
+        ) -> Option<Arc<dyn ObjectStore>> {
+            self.0.register_store(url, store)
+        }
+
+        fn get_store(&self, url: &Url) -> DataFusionResult<Arc<dyn ObjectStore>> {
+            self.0.get_store(url)
+        }
+    }
+
+    #[test]
+    fn a_registry_with_table_stores_is_recognized_behind_a_wrapper() {
+        let scoped = Arc::new(ScopedObjectStoreRegistry::default());
+        let default = Arc::new(DataFusionObjectStoreRegistry::new());
+        assert!(keeps_table_stores(scoped.as_ref()));
+        assert!(!keeps_table_stores(default.as_ref()));
+        assert!(keeps_table_stores(&Wrapper(scoped)));
+        assert!(!keeps_table_stores(&Wrapper(default)));
     }
 }

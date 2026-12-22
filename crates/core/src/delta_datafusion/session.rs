@@ -7,6 +7,7 @@ use datafusion::{
         SessionState, SessionStateBuilder,
         disk_manager::DiskManagerBuilder,
         memory_pool::FairSpillPool,
+        object_store::ObjectStoreRegistry,
         runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
     },
     prelude::{SessionConfig, SessionContext},
@@ -14,8 +15,9 @@ use datafusion::{
 };
 use url::Url;
 
+use crate::delta_datafusion::engine::AsObjectStoreUrl;
 use crate::delta_datafusion::planner::DeltaPlanner;
-use crate::delta_datafusion::scoped_object_store::ScopedObjectStoreRegistry;
+use crate::delta_datafusion::scoped_object_store::{ScopedObjectStoreRegistry, keeps_table_stores};
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::logstore::LogStore;
 
@@ -58,12 +60,20 @@ pub(crate) trait DeltaSessionExt: DataFusionSession {
     /// Ensure the session's `RuntimeEnv` has the object store registered for the log store's
     /// root URL.
     ///
-    /// Delta-created sessions retain separate stores for separate table paths, including when
-    /// those paths share one object-store origin. Re-registering the same table path refreshes
-    /// that path's store without changing any sibling table registration.
-    ///
     /// The session outlives any operation scope, so an operation-scoped log store registers the
     /// store of its parent, see [`LogStore::session_object_store`].
+    ///
+    /// This method is idempotent and will not overwrite an existing object store mapping for the
+    /// URL. Only a registry from [`DeltaRuntimeEnvBuilder::object_store_registry`] takes the store
+    /// in any case: it has one for each table path, and the credentials of an earlier one can have
+    /// expired.
+    ///
+    /// Note: this is a best-effort "check then register" helper and is not atomic. Concurrent
+    /// callers may race and register the same mapping multiple times (typically benign).
+    ///
+    /// If the session already has a (stale/incorrect) object store registered for the URL, this
+    /// method will not replace it; callers must explicitly override the mapping via
+    /// `RuntimeEnv::register_object_store`.
     fn ensure_object_store_registered(&self, log_store: &dyn LogStore) -> DeltaResult<()>;
 
     /// Ensure the session's `RuntimeEnv` has a per-table, prefixed object store registered.
@@ -97,8 +107,15 @@ where
     T: DataFusionSession + ?Sized,
 {
     fn ensure_object_store_registered(&self, log_store: &dyn LogStore) -> DeltaResult<()> {
-        self.runtime_env()
-            .register_object_store(log_store.root_url(), log_store.session_object_store());
+        let runtime = self.runtime_env();
+        let table_url = log_store.root_url();
+        if keeps_table_stores(runtime.object_store_registry.as_ref())
+            || runtime
+                .object_store(table_url.as_object_store_url())
+                .is_err()
+        {
+            runtime.register_object_store(table_url, log_store.session_object_store());
+        }
         Ok(())
     }
 }
@@ -287,26 +304,30 @@ impl From<DeltaSessionConfig> for SessionConfig {
 }
 
 /// A builder for configuring DataFusion RuntimeEnv with Delta-specific defaults
+#[derive(Default)]
 pub struct DeltaRuntimeEnvBuilder {
     inner: RuntimeEnvBuilder,
 }
 
 impl DeltaRuntimeEnvBuilder {
-    /// Create a fresh table-path-aware registry for one authorization scope.
+    /// A new object store registry that has a store for each table path.
     ///
-    /// Applications may share DataFusion memory and disk budgets while keeping
-    /// credential-bearing stores separate. This registry partitions sibling
-    /// table paths, not principals: never share it across authorization scopes.
-    pub fn object_store_registry()
-    -> Arc<dyn datafusion::execution::object_store::ObjectStoreRegistry> {
+    /// DataFusion's own registry has one store for each origin, such as a bucket. It cannot
+    /// serve a query over two tables of a bucket when each table has its own credentials. In this
+    /// registry a path uses the store of the longest registered path above it, and a path without
+    /// one is refused.
+    ///
+    /// Applications may share DataFusion memory and disk budgets while keeping credential-bearing
+    /// stores separate. This registry partitions table paths, not principals: never share it
+    /// across authorization scopes.
+    pub fn object_store_registry() -> Arc<dyn ObjectStoreRegistry> {
         Arc::new(ScopedObjectStoreRegistry::default())
     }
 
     /// Create a new builder with DataFusion's default runtime settings.
     pub fn new() -> Self {
         Self {
-            inner: RuntimeEnvBuilder::new()
-                .with_object_store_registry(Self::object_store_registry()),
+            inner: RuntimeEnvBuilder::new(),
         }
     }
 
@@ -331,12 +352,6 @@ impl DeltaRuntimeEnvBuilder {
     }
 }
 
-impl Default for DeltaRuntimeEnvBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// A wrapper for DataFusion's SessionContext with Delta-specific defaults
 ///
 /// This provides a way of creating DataFusion sessions with consistent
@@ -349,7 +364,7 @@ impl DeltaSessionContext {
     /// Create a new DeltaSessionContext with default configuration
     pub fn new() -> Self {
         let config = DeltaSessionConfig::default().into();
-        let runtime_env = DeltaRuntimeEnvBuilder::new().build();
+        let runtime_env = RuntimeEnvBuilder::new().build_arc().unwrap();
         Self::new_with_config_and_runtime(config, runtime_env)
     }
 
@@ -367,7 +382,7 @@ impl DeltaSessionContext {
             options.set(key, value)?;
         }
 
-        let runtime_env = DeltaRuntimeEnvBuilder::new().inner.build_arc()?;
+        let runtime_env = RuntimeEnvBuilder::new().build_arc()?;
         Ok(Self::new_with_config_and_runtime(config, runtime_env))
     }
 
@@ -413,8 +428,15 @@ mod tests {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::delta_datafusion::engine::AsObjectStoreUrl;
+    use arrow::datatypes::Int32Type;
+    use arrow_array::cast::AsArray as _;
+    use arrow_array::{Array, Int32Array, RecordBatch};
+    use datafusion::common::Result as DataFusionResult;
+    use object_store::ObjectStore;
+    use object_store::memory::InMemory;
+
     use crate::test_utils::datafusion::{WrapperSession, make_test_scalar_udf};
+    use crate::{DeltaTable, DeltaTableBuilder};
 
     const TEST_UDF_NAME: &str = "delta_rs_test_udf";
 
@@ -459,6 +481,79 @@ mod tests {
 
         let url = table.log_store().root_url().as_object_store_url();
         assert!(session.runtime_env().object_store(&url).is_ok());
+    }
+
+    /// A table with one row, at `path` in a store of its own.
+    async fn table_with_row(path: &str, id: i32) -> DeltaTable {
+        let url = Url::parse(&format!("memory:///{path}/")).unwrap();
+        let ids = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from(vec![id])) as Arc<dyn Array>,
+        )])
+        .unwrap();
+        DeltaTableBuilder::from_url(url.clone())
+            .unwrap()
+            .with_storage_backend(Arc::new(InMemory::new()), url)
+            .build()
+            .unwrap()
+            .write(vec![ids])
+            .await
+            .unwrap()
+    }
+
+    /// The ids in `table`, read with `session`.
+    async fn ids(session: &SessionContext, table: &DeltaTable) -> DataFusionResult<Vec<i32>> {
+        let provider = table.table_provider().await?;
+        let batches = session.read_table(provider)?.collect().await?;
+        Ok(batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn tables_of_one_origin_are_read_from_their_own_stores() {
+        let config: SessionConfig = DeltaSessionConfig::default().into();
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_store_registry(DeltaRuntimeEnvBuilder::object_store_registry())
+            .build_arc()
+            .unwrap();
+        let session = SessionContext::new_with_config_rt(config, runtime);
+        let first = table_with_row("first", 1).await;
+        let second = table_with_row("second", 2).await;
+        assert_eq!(ids(&session, &first).await.unwrap(), [1]);
+        assert_eq!(ids(&session, &second).await.unwrap(), [2]);
+        assert_eq!(ids(&session, &first).await.unwrap(), [1]);
+
+        // The table is opened again, with a new store, and the other one is not affected.
+        let reopened = table_with_row("first", 3).await;
+        assert_eq!(ids(&session, &reopened).await.unwrap(), [3]);
+        assert_eq!(ids(&session, &second).await.unwrap(), [2]);
+    }
+
+    #[tokio::test]
+    async fn a_store_of_the_caller_stays_in_a_registry_with_one_store_for_each_origin() {
+        let session = SessionContext::new();
+        let first = table_with_row("first", 1).await;
+        let origin = first.log_store().root_url().as_object_store_url();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        session
+            .runtime_env()
+            .register_object_store(origin.as_ref(), store.clone());
+
+        session
+            .state()
+            .ensure_object_store_registered(first.log_store().as_ref())
+            .unwrap();
+
+        let registered = session.runtime_env().object_store(&origin).unwrap();
+        assert!(Arc::ptr_eq(&registered, &store));
     }
 
     #[test]
