@@ -44,6 +44,9 @@ enum CreateError {
 
     #[error("An unloaded create commit requires SaveMode `error_if_exists`.")]
     UnloadedCommitRequiresErrorIfExists,
+
+    #[error("The commit of a new table is not a create operation.")]
+    NoCreateOperation,
 }
 
 impl From<CreateError> for DeltaTableError {
@@ -448,11 +451,11 @@ impl CreateBuilder {
         if table.log_store.is_delta_table_location().await? {
             return Err(CreateError::TableAlreadyExists.into());
         }
-        let (metadata, protocol) = match &operation {
-            DeltaOperation::Create {
-                metadata, protocol, ..
-            } => (metadata.clone(), protocol.clone()),
-            _ => unreachable!("CreateBuilder always produces DeltaOperation::Create"),
+        let DeltaOperation::Create {
+            metadata, protocol, ..
+        } = operation.clone()
+        else {
+            return Err(CreateError::NoCreateOperation.into());
         };
         let post_commit = with_operation(&table.log_store, |log_store| async move {
             CommitBuilder::from(commit_properties)
