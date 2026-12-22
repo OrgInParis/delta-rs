@@ -56,7 +56,6 @@ impl S3StorageRoute {
     fn validate(&self) -> Result<(), StorageRouteError> {
         validate_root(&self.root)?;
         if self.endpoint.scheme() != "https"
-            || self.endpoint.host_str().is_none()
             || !self.endpoint.username().is_empty()
             || self.endpoint.password().is_some()
             || self.endpoint.query().is_some()
@@ -156,9 +155,9 @@ fn validate_root(root: &Url) -> Result<(), StorageRouteError> {
     }
     Ok(())
 }
+/// Whether the S3 URL `location` is `root` or lies below it.
 fn contains(root: &Url, location: &Url) -> bool {
-    root.scheme() == location.scheme()
-        && root.host_str() == location.host_str()
+    root.host_str() == location.host_str()
         && (root.path().trim_end_matches('/') == location.path().trim_end_matches('/')
             || location
                 .path()
@@ -203,5 +202,92 @@ mod tests {
             routes
         );
         assert!(CatalogStorageRoutes::decode(r#"[{"root":"s3://b/","endpoint":"http://ceph/","region":"x","virtual_hosted":false}]"#).is_err());
+    }
+    #[test]
+    fn a_location_uses_the_route_of_its_own_root() {
+        let routes = CatalogStorageRoutes::default()
+            .with(route("s3://tenant/a"))
+            .and_then(|routes| routes.with(route("s3://tenant/b/c")))
+            .unwrap();
+        let root = |location: &str| {
+            let route = routes.for_location(&Url::parse(location).unwrap());
+            route.map(|route| route.root.as_str())
+        };
+        assert_eq!(root("s3://tenant/a/file").unwrap(), "s3://tenant/a");
+        assert_eq!(root("s3://tenant/b/c/file").unwrap(), "s3://tenant/b/c");
+        assert!(matches!(
+            root("s3://tenant/b/file"),
+            Err(StorageRouteError::Missing)
+        ));
+        assert!(matches!(
+            root("gs://tenant/a/file"),
+            Err(StorageRouteError::Root)
+        ));
+        for overlapping in ["s3://tenant/a", "s3://tenant/a/b", "s3://tenant/b"] {
+            assert!(
+                matches!(
+                    routes.clone().with(route(overlapping)),
+                    Err(StorageRouteError::Overlap)
+                ),
+                "{overlapping}"
+            );
+        }
+    }
+    #[test]
+    fn a_route_needs_a_plain_root_an_https_origin_and_a_region() {
+        let route = |root: &str, endpoint: &str, region: &str| {
+            let (root, endpoint) = (Url::parse(root).unwrap(), Url::parse(endpoint).unwrap());
+            S3StorageRoute::new(root, endpoint, region.into(), true)
+        };
+        let (root, endpoint) = ("s3://tenant/a", "https://ceph.example:9000");
+        let valid = route(root, endpoint, "region").unwrap();
+        assert_eq!(valid.endpoint().as_str(), "https://ceph.example:9000/");
+        assert_eq!(valid.region(), "region");
+        assert!(valid.virtual_hosted());
+        assert_eq!(valid.options()["AWS_S3_ADDRESSING_STYLE"], "virtual");
+        for root in [
+            "gs://tenant/a",
+            "s3:///a",
+            "s3://user@tenant/a",
+            "s3://:secret@tenant/a",
+            "s3://tenant/a?part=1",
+            "s3://tenant/a#part",
+            "s3://tenant:1/a",
+            "s3://tenant/a%2Fb",
+            "s3://tenant/a\\b",
+        ] {
+            assert!(
+                matches!(
+                    route(root, endpoint, "region"),
+                    Err(StorageRouteError::Root)
+                ),
+                "{root}"
+            );
+        }
+        for endpoint in [
+            "http://ceph.example",
+            "https://user@ceph.example",
+            "https://:secret@ceph.example",
+            "https://ceph.example?part=1",
+            "https://ceph.example#part",
+            "https://ceph.example/s3",
+        ] {
+            assert!(
+                matches!(
+                    route(root, endpoint, "region"),
+                    Err(StorageRouteError::Endpoint)
+                ),
+                "{endpoint}"
+            );
+        }
+        for region in ["", " region", "region "] {
+            assert!(
+                matches!(
+                    route(root, endpoint, region),
+                    Err(StorageRouteError::Region)
+                ),
+                "{region:?}"
+            );
+        }
     }
 }

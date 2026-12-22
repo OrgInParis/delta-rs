@@ -12,7 +12,6 @@ use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::filter_pushdown::{FilterDescription, FilterPushdownPhase};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
-use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr,
@@ -689,24 +688,6 @@ impl ExecutionPlan for DeltaScan {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         self.parquet_scan.execute(partition, context)
-    }
-
-    /// Offer the projection to the Parquet scan. It resolves an access such as `address.city` to
-    /// the leaf that holds the field, and then decodes that leaf alone.
-    fn try_swapping_with_projection(
-        &self,
-        projection: &ProjectionExec,
-    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        let Some(parquet_scan) = self.parquet_scan.try_swapping_with_projection(projection)? else {
-            return Ok(None);
-        };
-        Ok(Some(Arc::new(DeltaScan {
-            table_url: self.table_url.clone(),
-            config: self.config.clone(),
-            parquet_scan,
-            logical_schema: self.logical_schema.clone(),
-            metrics: self.metrics.clone(),
-        })))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

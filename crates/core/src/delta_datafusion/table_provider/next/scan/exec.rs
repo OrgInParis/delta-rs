@@ -46,7 +46,7 @@ use deltalake_kernel_executor::query::scan::expr_adapter::DeltaPhysicalExprAdapt
 use futures::TryStreamExt as _;
 use futures::stream::{Stream, StreamExt};
 
-use super::narrow::{self, FieldAccess};
+use super::narrow;
 use super::plan::KernelScanPlan;
 use super::runtime_filter::RuntimeScanFilePruner;
 use crate::delta_datafusion::file_id::file_id_field;
@@ -586,8 +586,7 @@ impl ExecutionPlan for DeltaScanExec {
     /// see [`narrow`](super::narrow). The projection itself stays above the scan.
     ///
     /// The scan stays as it is if the table maps column names, because the names in the files
-    /// then differ from those in the projection, and if it retains a row index. It also stays if
-    /// a field belongs to a column that is not read from Parquet, such as a partition column.
+    /// then differ from those in the projection, and if it retains a row index.
     fn try_swapping_with_projection(
         &self,
         projection: &ProjectionExec,
@@ -608,17 +607,6 @@ impl ExecutionPlan for DeltaScanExec {
         let Some(access) = narrow::access_of(projection.expr(), &self.schema(), parquet) else {
             return Ok(None);
         };
-        let reads_field_of_added_column = access.iter().any(|(name, column)| {
-            matches!(column, FieldAccess::Fields(_))
-                && self
-                    .scan_plan
-                    .parquet_read_schema
-                    .field_with_name(name)
-                    .is_err()
-        });
-        if reads_field_of_added_column {
-            return Ok(None);
-        }
         let Some(narrowed) = self.scan_plan.narrowed(&access)? else {
             return Ok(None);
         };
