@@ -415,7 +415,9 @@ mod tests {
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
     use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::common::{ScalarValue, assert_batches_eq, assert_batches_sorted_eq};
-    use datafusion::physical_plan::{collect, displayable};
+    use datafusion::physical_plan::{
+        ChildrenPropertiesMode, ReplaceChildrenOptions, collect, displayable, empty::EmptyExec,
+    };
     use datafusion::prelude::{SessionContext, col, lit};
     use datafusion_datasource::{FileRange, PartitionedFile, file_groups::FileGroup};
     use rstest::rstest;
@@ -516,6 +518,14 @@ mod tests {
             .unwrap()
     }
 
+    fn with_child(
+        scan: DeltaScanExec,
+        child: Arc<dyn ExecutionPlan>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let options = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
+        Arc::new(scan).replace_children(vec![child], options)
+    }
+
     fn scans<T: ExecutionPlan + Clone>(plan: &Arc<dyn ExecutionPlan>) -> Vec<T> {
         let mut scans = Vec::new();
         plan.apply(|node| {
@@ -595,6 +605,24 @@ mod tests {
                 &run(plan).await
             );
         }
+    }
+
+    #[tokio::test]
+    async fn another_process_reads_no_row_of_a_scan_without_files() {
+        let (_directory, table) = numbers().await;
+        let provider = table.table_provider().with_row_offset_column("offset");
+        let plan = plan(provider, "SELECT n, \"offset\" FROM t WHERE n > 8").await;
+        let scan = scans::<DeltaScanExec>(&plan).remove(0);
+        let child = Arc::clone(scan.children()[0]);
+        assert!(child.is::<EmptyExec>());
+
+        let received = received(&plan);
+
+        for plan in [plan, received] {
+            assert!(run(plan).await.is_empty());
+        }
+        // An optimizer rule can build the scan again with the child that it has.
+        assert!(with_child(scan, child).is_ok());
     }
 
     #[rstest]
@@ -779,6 +807,20 @@ mod tests {
                 format!("Error during planning: {reason}")
             );
         }
+
+        let empty: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(scan.children()[0].schema()));
+        let reason = "Error during planning: DV child omits selected files";
+        assert_eq!(
+            refusal(
+                ScanTransport::of_data(&scan).unwrap(),
+                &[Arc::clone(&empty)]
+            ),
+            reason
+        );
+        assert_eq!(
+            with_child(scan, empty).unwrap_err().strip_backtrace(),
+            reason
+        );
     }
 
     #[tokio::test]

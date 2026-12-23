@@ -32,8 +32,8 @@ use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
     InputDistributionRequirements, PhysicalExpr, ReplaceChildrenOptions, SortOrderPushdownResult,
-    Statistics, coalesce_partitions::CoalescePartitionsExec, stream::RecordBatchStreamAdapter,
-    union::UnionExec,
+    Statistics, coalesce_partitions::CoalescePartitionsExec, empty::EmptyExec,
+    stream::RecordBatchStreamAdapter, union::UnionExec,
 };
 use datafusion::scalar::ScalarValue;
 use datafusion_datasource::{file_scan_config::FileScanConfig, source::DataSourceExec};
@@ -332,6 +332,11 @@ impl DeltaScanExec {
                 for input in union.inputs() {
                     visit(input, expected, sources, file_filter_id, observed)?;
                 }
+                return Ok(());
+            }
+            // The input of a scan without files. In place of a file it is refused below, because
+            // the file is missing in `observed`.
+            if plan.is::<EmptyExec>() {
                 return Ok(());
             }
             let Some(source_exec) = plan.downcast_ref::<DataSourceExec>() else {
