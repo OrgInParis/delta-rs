@@ -412,7 +412,7 @@ fn rebuild_parquet_scans(
 mod tests {
     use super::*;
 
-    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
     use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::common::{ScalarValue, assert_batches_eq, assert_batches_sorted_eq};
     use datafusion::physical_plan::{
@@ -645,6 +645,27 @@ mod tests {
         let expected = run(plan).await;
         assert!(!expected.is_empty());
         assert_eq!(run(received).await, expected);
+    }
+
+    #[rstest]
+    #[case::equal("x = CAST('NaN' AS DOUBLE)")]
+    #[case::not_equal("x <> CAST('NaN' AS DOUBLE)")]
+    #[case::less("x < CAST('inf' AS DOUBLE)")]
+    #[case::greater("x > CAST('-inf' AS DOUBLE)")]
+    #[tokio::test]
+    async fn another_process_compares_with_nan_and_infinity(#[case] condition: &str) {
+        let directory = tempfile::tempdir().unwrap();
+        let url = Url::from_directory_path(directory.path().canonicalize().unwrap()).unwrap();
+        let values = [1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let column: ArrayRef = Arc::new(Float64Array::from(values.to_vec()));
+        let rows = RecordBatch::try_from_iter([("x", column)]).unwrap();
+        let table = DeltaTable::try_from_url(url).await.unwrap();
+        let table = table.write([rows]).await.unwrap();
+
+        let sql = format!("SELECT x FROM t WHERE {condition}");
+        let plan = plan(table.table_provider(), &sql).await;
+        let received = received(&plan);
+        assert_eq!(run(received).await, run(plan).await);
     }
 
     #[tokio::test]
