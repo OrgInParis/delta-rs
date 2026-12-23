@@ -107,6 +107,14 @@ fn in_list_to_delta_predicate(in_list: &InList) -> Result<Predicate> {
 pub fn to_delta_expression(expr: &Expr) -> Result<Expression> {
     match expr {
         Expr::Column(column) => Ok(Expression::Column(ColumnName::new([column.name.as_str()]))),
+        // Predicates skip files by the bounds in the log. Earlier writers rounded the bounds of
+        // a decimal column to a 64-bit float, which holds any 15 digits but not more, so a file
+        // can hold a longer decimal that lies outside its bounds.
+        Expr::Literal(ScalarValue::Decimal128(Some(value), ..), _)
+            if value.unsigned_abs() >= 10_u128.pow(15) =>
+        {
+            plan_err!("Cannot skip files by a decimal of more than 15 digits: {expr}")
+        }
         Expr::Literal(scalar, _meta) => {
             Ok(Expression::Literal(datafusion_scalar_to_scalar(scalar)?))
         }

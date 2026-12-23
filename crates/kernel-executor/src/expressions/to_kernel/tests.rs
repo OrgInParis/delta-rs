@@ -204,6 +204,27 @@ fn test_not_in_list_with_null_is_not_converted() {
 }
 
 #[test]
+fn test_decimal_of_more_than_15_digits_is_not_converted() {
+    for (value, converted) in [
+        (999_999_999_999_999, true),
+        (-999_999_999_999_999, true),
+        (1_000_000_000_000_000, false),
+        (-1_000_000_000_000_000, false),
+    ] {
+        let value = lit(ScalarValue::Decimal128(Some(value), 18, 2));
+        for expr in [
+            col("k").eq(value.clone()),
+            value.clone().not_eq(col("k")),
+            col("k").in_list(vec![value.clone()], true),
+            col("k").between(value.clone(), value.clone()),
+            col("a").eq(lit(1)).or(col("k").lt(value)),
+        ] {
+            assert_eq!(to_delta_predicate(&expr).is_ok(), converted, "{expr}");
+        }
+    }
+}
+
+#[test]
 fn test_single_item_in_list_converts_to_bare_predicate() {
     let expr = col("part").in_list(vec![lit("a")], false);
 

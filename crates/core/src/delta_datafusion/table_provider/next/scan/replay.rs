@@ -336,6 +336,7 @@ fn extract_precision(data: &Option<StructData>, name: impl AsRef<str>) -> Precis
     if let Some(field_index) = data.as_ref().and_then(|v| v.index_of(name.as_ref())) {
         data.as_ref()
             .map(|v| match to_datafusion_scalar(&v.values()[field_index]) {
+                Ok(df) if is_approximate(&df) => Precision::Inexact(df),
                 Ok(df) => Precision::Exact(df),
                 _ => Precision::Absent,
             })
@@ -343,6 +344,16 @@ fn extract_precision(data: &Option<StructData>, name: impl AsRef<str>) -> Precis
     } else {
         Precision::Absent
     }
+}
+
+/// Whether the values of a file can differ from the bounds that the log holds for them.
+///
+/// Earlier writers rounded the bounds of a DECIMAL column to a 64-bit float, and the bounds of a
+/// DOUBLE or REAL column leave NaN out. DataFusion puts a constant in place of a column whose
+/// exact bounds are equal, so these must not count as exact.
+fn is_approximate(bound: &ScalarValue) -> bool {
+    let data_type = bound.data_type();
+    data_type.is_decimal() || data_type.is_floating()
 }
 
 fn extract_struct(scalar: Option<Scalar>) -> Option<StructData> {
@@ -514,13 +525,16 @@ mod tests {
 
     use datafusion::common::stats::Precision;
     use delta_kernel::Engine;
+    use delta_kernel::expressions::{Scalar, StructData};
     use delta_kernel::scan::ScanMetadata;
     use delta_kernel::scan::state::{DvInfo, ScanFile};
+    use delta_kernel::schema::{StructField, StructType};
     use futures::{TryStreamExt, stream};
+    use rstest::rstest;
     use url::Url;
 
     use super::super::plan::KernelScanPlan;
-    use super::{ScanContext, ScanFileContext, ScanFileStream, visit_scan_file};
+    use super::{ScanContext, ScanFileContext, ScanFileStream, extract_precision, visit_scan_file};
     use crate::DeltaResult;
     use crate::delta_datafusion::{
         DeltaScanConfig, engine::DataFusionEngine, session::create_session,
@@ -558,6 +572,25 @@ mod tests {
             ctx.files[0].meta.location.as_str(),
             "file:///tmp/delta/part-000.parquet"
         );
+    }
+
+    #[rstest]
+    #[case::bigint(Scalar::Long(5), true)]
+    #[case::text(Scalar::String("5".to_owned()), true)]
+    #[case::decimal(Scalar::decimal(5, 10, 2).unwrap(), false)]
+    #[case::double(Scalar::Double(5.0), false)]
+    #[case::real(Scalar::Float(5.0), false)]
+    fn test_bounds_that_can_differ_from_the_values_are_inexact(
+        #[case] bound: Scalar,
+        #[case] exact: bool,
+    ) {
+        let schema = StructType::try_new([StructField::nullable("k", bound.data_type())]).unwrap();
+        let bounds = StructData::try_new(Arc::new(schema), vec![bound]).unwrap();
+        match extract_precision(&Some(bounds), "k") {
+            Precision::Exact(_) => assert!(exact),
+            Precision::Inexact(_) => assert!(!exact),
+            Precision::Absent => panic!("the bound is lost"),
+        }
     }
 
     /// Replays `table_with_column_mapping` (2 files: 4 and 1 rows), applying `edit` to each batch.
