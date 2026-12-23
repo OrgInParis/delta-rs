@@ -818,6 +818,34 @@ async fn test_update_key_that_needs_backticks() {
 }
 
 #[tokio::test]
+async fn test_update_column_named_like_another_column_of_the_scan() {
+    let columns = [("id", 1), ("source.id", 10)];
+    let columns = columns.map(|(name, value)| {
+        let values: arrow::array::ArrayRef = Arc::new(Int32Array::from(vec![value]));
+        (name, values)
+    });
+    let table = DeltaTable::new_in_memory()
+        .write([RecordBatch::try_from_iter(columns).unwrap()])
+        .await
+        .unwrap();
+
+    let (table, _) = table
+        .update()
+        .with_update(Column::from_name("source.id"), lit(11))
+        .await
+        .unwrap();
+
+    let expected = [
+        "+----+-----------+",
+        "| id | source.id |",
+        "+----+-----------+",
+        "| 1  | 11        |",
+        "+----+-----------+",
+    ];
+    assert_batches_sorted_eq!(expected, &get_data(&table).await);
+}
+
+#[tokio::test]
 async fn test_update_safe_cast_converts_invalid_values_to_null() {
     let table = prepare_values_table().await;
     let (table, metrics) = table

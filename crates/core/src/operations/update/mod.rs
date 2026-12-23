@@ -390,7 +390,8 @@ async fn execute(
                         .otherwise(current)?
                         .alias(field.name())
                 }
-                None => current,
+                // Without its relation the column `source.id` cannot be taken for one of that name.
+                None => current.alias(field.name()),
             };
             Ok::<_, DataFusionError>(expr)
         })
