@@ -142,7 +142,7 @@ mod tests {
     /// Two writers at the same time, with their time in `write` and that of their column tasks.
     #[rstest]
     #[case::column_tasks_take_longer([(5, 90), (7, 3)], 90, 7)]
-    #[case::write_takes_longer([(5, 9), (30, 3)], 30, 30)]
+    #[case::write_takes_longer([(30, 3), (5, 9)], 30, 30)]
     #[tokio::test]
     async fn the_slowest_writer_gives_the_time_of_the_write(
         #[case] times: [(u64, u64); 2],
