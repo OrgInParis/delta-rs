@@ -2,6 +2,7 @@
 
 mod fs_common;
 
+mod approximate_bounds;
 mod checkpoint_writer;
 mod command_filesystem_check;
 mod command_merge;
