@@ -549,8 +549,9 @@ macro_rules! expr_vec_fmt {
     ( $ARRAY:expr ) => {{
         $ARRAY
             .iter()
-            .map(|e| format!("{}", SqlFormat { expr: e }))
-            .collect::<Vec<String>>()
+            .map(fmt_expr_to_sql)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| fmt::Error)?
             .join(", ")
     }};
 }
@@ -716,16 +717,11 @@ pub fn fmt_expr_to_sql(expr: &Expr) -> Result<String, DeltaTableError> {
 }
 
 fn fmt_function(f: &mut fmt::Formatter, fun: &str, distinct: bool, args: &[Expr]) -> fmt::Result {
-    let args: Vec<String> = args
-        .iter()
-        .map(|arg| format!("{}", SqlFormat { expr: arg }))
-        .collect();
-
     let distinct_str = match distinct {
         true => "DISTINCT ",
         false => "",
     };
-    write!(f, "{fun}({distinct_str}{})", args.join(", "))
+    write!(f, "{fun}({distinct_str}{})", expr_vec_fmt!(args))
 }
 
 macro_rules! format_option {
@@ -877,6 +873,7 @@ mod test {
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::functions::core::arrow_cast;
     use datafusion::functions::core::expr_ext::FieldAccessor;
+    use datafusion::functions::core::expr_fn::coalesce;
     use datafusion::functions::encoding::expr_fn::decode;
     use datafusion::functions::expr_fn::substring;
     use datafusion::functions_nested::expr_ext::{IndexAccessor, SliceAccessor};
@@ -899,6 +896,20 @@ mod test {
     use super::parse_predicate_expression;
 
     const TEST_UDF_NAME: &str = "delta_rs_parse_expr_test_udf";
+
+    /// An interval has no text, neither has a function or a list that holds one.
+    #[test]
+    fn test_expr_without_sql_text() {
+        let interval = || lit(ScalarValue::new_interval_mdn(0, 2, 0));
+        for expr in [
+            interval(),
+            coalesce(vec![col("a"), interval()]),
+            col("a").in_list(vec![interval()], false),
+            col("a").in_list(vec![interval()], true),
+        ] {
+            assert!(fmt_expr_to_sql(&expr).is_err(), "{expr}");
+        }
+    }
 
     struct ParseTest {
         expr: Expr,
