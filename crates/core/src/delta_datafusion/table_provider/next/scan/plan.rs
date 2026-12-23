@@ -253,8 +253,6 @@ pub(crate) struct KernelScanPlan {
     /// The snapshot that `scan` reads. An eager snapshot holds its file list in memory, so
     /// file skipping that is decided during execution reads no log files.
     pub(crate) snapshot: Snapshot,
-    /// Original logical kernel predicate, retained for exact plan reconstruction.
-    pub(crate) scan_predicate: Option<PredicateRef>,
     /// Query scoped contract shared across planning and execution.
     pub(crate) contract: ProjectedScanContract,
     /// Physical schema used for Parquet reads and predicate evaluation.
@@ -329,9 +327,7 @@ impl KernelScanPlan {
             kernel_predicate
         };
 
-        let scan_builder = snapshot
-            .scan_builder()
-            .with_predicate(scan_predicate.clone());
+        let scan_builder = snapshot.scan_builder().with_predicate(scan_predicate);
 
         let scan = if contract.kernel_projection.is_some() {
             let kernel_projection_names = contract
@@ -358,7 +354,6 @@ impl KernelScanPlan {
         Ok(Self {
             scan,
             snapshot: snapshot.clone(),
-            scan_predicate,
             contract,
             parquet_read_schema,
             parquet_predicate_schema,
@@ -394,7 +389,6 @@ impl KernelScanPlan {
         Ok(Some(Self {
             scan: Arc::clone(&self.scan),
             snapshot: self.snapshot.clone(),
-            scan_predicate: self.scan_predicate.clone(),
             contract,
             parquet_read_schema,
             parquet_predicate_schema,

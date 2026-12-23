@@ -43,7 +43,7 @@ use crate::operations::{
 const MAGIC: &[u8] = b"DELTA-EXEC\0";
 
 /// Changes with every change of the format. Only the same version is decoded.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 enum Operator {
@@ -545,14 +545,14 @@ mod tests {
         assert!(DeltaExecutionCodec::recognizes(b"DELTA-EXEC\0..."));
         assert!(!DeltaExecutionCodec::recognizes(b"DELTA-EXEC"));
 
-        let other_version = [MAGIC, &2_u32.to_le_bytes(), b"{}"].concat();
+        let other_version = [MAGIC, &3_u32.to_le_bytes(), b"{}"].concat();
         let no_operator = [MAGIC, &VERSION.to_le_bytes(), b"{}"].concat();
         for (bytes, reason) in [
             (b"{}".as_slice(), "missing discriminator"),
             (MAGIC, "missing version"),
             (
                 &other_version,
-                "the plan has version 2 of the format, and this process has version 3",
+                "the plan has version 3 of the format, and this process has version 4",
             ),
             (&no_operator, "expected value at line 1 column 2"),
         ] {

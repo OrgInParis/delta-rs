@@ -30,7 +30,7 @@ use datafusion_datasource::{
     source::DataSourceExec,
 };
 use datafusion_proto::{bytes::Serializeable, generated::datafusion_common::ColumnStats};
-use delta_kernel::{ExpressionRef, PredicateRef, schema::SchemaRef as KernelSchemaRef};
+use delta_kernel::{ExpressionRef, schema::SchemaRef as KernelSchemaRef};
 use deltalake_kernel_executor::query::scan::expr_adapter::DeltaPhysicalExprAdapterFactory;
 use prost::Message;
 use serde::{Deserialize, Serialize};
@@ -50,12 +50,12 @@ fn invalid(error: impl std::fmt::Display) -> DataFusionError {
     DataFusionError::Plan(format!("Delta scan transport: {error}"))
 }
 
+/// The files are already chosen, so the kernel predicate that skips files stays here.
 #[derive(Serialize, Deserialize)]
 struct ScanPlan {
     snapshot: Snapshot,
     logical_schema: KernelSchemaRef,
     physical_schema: KernelSchemaRef,
-    predicate: Option<PredicateRef>,
     contract: ProjectedScanContract,
     parquet_read_schema: SchemaRef,
     parquet_predicate_schema: SchemaRef,
@@ -70,7 +70,6 @@ impl ScanPlan {
             snapshot: Snapshot::from_kernel_for_transport(plan.scan.snapshot().clone()),
             logical_schema: plan.scan.logical_schema().clone(),
             physical_schema: plan.scan.physical_schema().clone(),
-            predicate: plan.scan_predicate.clone(),
             contract: plan.contract.clone(),
             parquet_read_schema: plan.parquet_read_schema.clone(),
             parquet_predicate_schema: plan.parquet_predicate_schema.clone(),
@@ -89,7 +88,6 @@ impl ScanPlan {
             .snapshot
             .scan_builder()
             .with_schema(self.logical_schema)
-            .with_predicate(self.predicate.clone())
             .build()
             .map_err(invalid)?;
         if scan.physical_schema() != &self.physical_schema {
@@ -98,7 +96,6 @@ impl ScanPlan {
         Ok(Arc::new(KernelScanPlan {
             scan: Arc::new(scan),
             snapshot: self.snapshot,
-            scan_predicate: self.predicate,
             contract: self.contract,
             parquet_read_schema: self.parquet_read_schema,
             parquet_predicate_schema: self.parquet_predicate_schema,
