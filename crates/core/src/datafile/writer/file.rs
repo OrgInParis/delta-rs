@@ -162,6 +162,7 @@ impl FileArrowWriter {
                 config.file_schema.clone(),
                 writer_properties,
                 Some(options.clone()),
+                config.encoding_time.clone(),
             )
             .map(Self::Parallel)
         } else {

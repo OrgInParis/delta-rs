@@ -46,15 +46,15 @@ mod tests {
     use std::num::NonZeroU64;
     use std::pin::Pin;
     use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     };
     use std::task::{Context, Poll};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use arrow_array::cast::AsArray as _;
     use arrow_array::types::Int64Type;
-    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use datafusion::catalog::memory::MemorySourceConfig;
     use datafusion::common::Result as DataFusionResult;
@@ -63,14 +63,21 @@ mod tests {
     use datafusion::prelude::SessionContext;
     use futures::{Stream, TryStreamExt as _, stream};
     use object_store::memory::InMemory;
+    use parquet::column::page_store::{
+        InMemoryPageStore, PageKey, PageStore, PageStoreArgs, PageStoreFactory,
+    };
+    use parquet::errors::Result as ParquetResult;
+    use parquet::file::properties::WriterProperties;
     use rstest::rstest;
+    use url::Url;
 
+    use crate::datafile::writer::ArrowWriterOptions;
     use crate::datafile::writer::test_utils::test_props;
 
     use super::{
-        ObjectStoreRef, SendableRecordBatchStream, WriterConfig, max_concurrent_writers,
-        parse_positive_usize, queued_batches, write_streams, writer_batch_concurrency,
-        writer_lanes,
+        CDC_COLUMN_NAME, LaneLimits, ObjectStoreRef, SendableRecordBatchStream, WriteSinkConfig,
+        WriterConfig, WriterLanes, max_concurrent_writers, parse_positive_usize, queued_batches,
+        write_lanes, write_partitions, write_streams, writer_batch_concurrency, writer_lanes,
     };
 
     #[rstest]
@@ -130,6 +137,130 @@ mod tests {
         }
         found.sort_unstable();
         assert_eq!(found, (0..8).collect::<Vec<_>>());
+    }
+
+    /// Two writers at the same time, with their time in `write` and that of their column tasks.
+    #[rstest]
+    #[case::column_tasks_take_longer([(5, 90), (7, 3)], 90, 7)]
+    #[case::write_takes_longer([(5, 9), (30, 3)], 30, 30)]
+    #[tokio::test]
+    async fn the_slowest_writer_gives_the_time_of_the_write(
+        #[case] times: [(u64, u64); 2],
+        #[case] write_time_ms: u64,
+        #[case] longest_write_ms: u64,
+    ) {
+        let schema = write_streams_schema();
+        let input = || -> SendableRecordBatchStream {
+            let batches = stream::iter([Ok(RecordBatch::new_empty(schema.clone()))]);
+            Box::pin(RecordBatchStreamAdapter::new(schema.clone(), batches))
+        };
+        let limits = LaneLimits {
+            lanes: 2,
+            bytes_per_lane: None,
+            queued_batches: 1,
+        };
+        let lanes = WriterLanes::new(vec![input(), input()], limits);
+        let times = Mutex::new(times.into_iter());
+        let start = Instant::now();
+
+        let (_, metrics) = write_lanes(lanes, |_| {
+            let (write_ms, encoding_ms) = times.lock().unwrap().next().unwrap();
+            async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok((vec![], write_ms, encoding_ms))
+            }
+        })
+        .await
+        .unwrap();
+
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        assert_eq!(metrics.write_time_ms, write_time_ms);
+        let scan_times = 100 - longest_write_ms..=elapsed_ms - longest_write_ms;
+        assert!(scan_times.contains(&metrics.scan_time_ms), "{metrics:?}");
+    }
+
+    /// Page stores that take 10 ms for each value, so that the encoding of the columns has a
+    /// known minimum time.
+    #[derive(Debug, Default)]
+    struct SlowPageStores {
+        delays_ms: Arc<AtomicU64>,
+    }
+
+    impl PageStoreFactory for SlowPageStores {
+        fn create(&self, _: &PageStoreArgs<'_>) -> ParquetResult<Box<dyn PageStore>> {
+            Ok(Box::new(SlowPageStore {
+                delays_ms: self.delays_ms.clone(),
+                store: InMemoryPageStore::default(),
+            }))
+        }
+    }
+
+    struct SlowPageStore {
+        delays_ms: Arc<AtomicU64>,
+        store: InMemoryPageStore,
+    }
+
+    impl PageStore for SlowPageStore {
+        fn put(&mut self, value: bytes::Bytes) -> ParquetResult<PageKey> {
+            std::thread::sleep(Duration::from_millis(10));
+            self.delays_ms.fetch_add(10, Ordering::Relaxed);
+            self.store.put(value)
+        }
+
+        fn take(&mut self, key: PageKey) -> ParquetResult<bytes::Bytes> {
+            self.store.take(key)
+        }
+    }
+
+    /// Each column has three pages: two are full while its rows arrive, the last one ends with
+    /// the file.
+    #[rstest]
+    #[case::data(&[], false)]
+    #[case::data_of_a_partitioned_table(&["id"], false)]
+    #[case::change_data(&[], true)]
+    #[case::change_data_of_a_partitioned_table(&["id"], true)]
+    #[tokio::test]
+    async fn the_time_of_a_write_contains_the_encoding_of_all_columns(
+        #[case] partition_columns: &[&str],
+        #[case] contains_cdc: bool,
+    ) {
+        let mut rows: Vec<(&str, ArrayRef)> = vec![
+            ("id", Arc::new(Int64Array::from(vec![1; 250]))),
+            ("value", Arc::new(Int64Array::from_iter_values(0..250))),
+        ];
+        if contains_cdc {
+            let change_types = Arc::new(StringArray::from(vec!["insert"; 250]));
+            rows.push((CDC_COLUMN_NAME, change_types));
+        }
+        let rows = RecordBatch::try_from_iter(rows).unwrap();
+        let schema = rows.schema();
+        let plan = MemorySourceConfig::try_new_exec(&[vec![rows]], schema, None).unwrap();
+        let page_stores = SlowPageStores::default();
+        let delays_ms = page_stores.delays_ms.clone();
+        let parquet = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_data_page_row_count_limit(100)
+            .set_write_batch_size(100)
+            .build();
+        let arrow = ArrowWriterOptions::new().with_page_store_factory(Arc::new(page_stores));
+        let config = WriteSinkConfig {
+            partition_columns: partition_columns.iter().map(ToString::to_string).collect(),
+            object_store: write_streams_object_store(),
+            store_root: Url::parse("memory:///").unwrap(),
+            props: test_props(Some(parquet), Some(arrow), None, None),
+            column_mapping: None,
+        };
+        let context = SessionContext::new().task_ctx();
+
+        let (_, metrics) = write_partitions(context, plan, None, config, contains_cdc)
+            .await
+            .unwrap();
+
+        let encoding_ms = delays_ms.load(Ordering::Relaxed);
+        assert!(encoding_ms > 0);
+        assert!(metrics.write_time_ms >= encoding_ms, "{metrics:?}");
+        // On this runtime with one thread, no column is encoded while `write` runs.
+        assert!(metrics.scan_time_ms >= encoding_ms, "{metrics:?}");
     }
 
     fn write_streams_schema() -> Arc<ArrowSchema> {
@@ -325,9 +456,11 @@ fn max_concurrent_writers() -> usize {
 /// Metrics captured from execution
 #[derive(Debug, Default, Clone)]
 pub struct WriteExecutionPlanMetrics {
-    /// Elapsed time without the time of the slowest writer, which runs at the same time.
+    /// Elapsed time without the time that the slowest writer, which runs at the same time,
+    /// took to accept the batches.
     pub scan_time_ms: u64,
-    /// Time of the slowest writer.
+    /// Time of the slowest writer. The tasks that encode its columns run at the same time
+    /// and their times are added up, so this can be longer than the elapsed time.
     pub write_time_ms: u64,
 }
 
@@ -516,6 +649,15 @@ fn apply_column_mapping_to_plan(
 pub(crate) struct WriteStreamMetrics {
     pub rows_written: u64,
     pub write_time_ms: u64,
+    /// Time of the column tasks, see [`DeltaWriter::close_timed`].
+    pub encoding_time_ms: u64,
+}
+
+/// Time of a writer that spent `write_ms` in [`DeltaWriter::write`] and whose column tasks
+/// encoded for `encoding_ms`. `write` waits for tasks that are behind, so the two overlap and
+/// only the longer one counts.
+fn writer_time_ms(write_ms: u64, encoding_ms: u64) -> u64 {
+    write_ms.max(encoding_ms)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -668,12 +810,13 @@ pub(crate) async fn write_streams_with_capacity(
             let _ = writer.abort().await;
             return Err(DeltaTableError::Generic(WRITE_CANCELLED_MSG.to_string()));
         }
-        let adds = writer.close().await?;
-        Ok::<(Vec<Add>, u64, u64), DeltaTableError>((
-            adds,
-            metrics.write_time_ms,
-            metrics.rows_written,
-        ))
+        let (adds, encoding_time_ms) = writer.close_timed().await?;
+        let metrics = WriteStreamMetrics {
+            rows_written: metrics.rows_written,
+            write_time_ms: metrics.write_time_ms,
+            encoding_time_ms,
+        };
+        Ok::<_, DeltaTableError>((adds, metrics))
     });
 
     let mut worker_set = JoinSet::new();
@@ -693,7 +836,7 @@ pub(crate) async fn write_streams_with_capacity(
     drop(tx);
 
     let mut worker_error: Option<DeltaTableError> = None;
-    let mut writer_result: Option<DeltaResult<(Vec<Add>, u64, u64)>> = None;
+    let mut writer_result: Option<DeltaResult<(Vec<Add>, WriteStreamMetrics)>> = None;
     let mut workers_remaining = worker_count;
 
     while workers_remaining > 0 || writer_result.is_none() {
@@ -779,8 +922,8 @@ pub(crate) async fn write_streams_with_capacity(
     let writer_result = writer_result.ok_or_else(|| {
         DeltaTableError::Generic("writer task did not produce a result".to_string())
     })?;
-    let (adds, write_time_ms, rows_written) = match writer_result {
-        Ok(values) => values,
+    let written = match writer_result {
+        Ok(written) => written,
         // The synthetic cancellation error means a worker failure triggered the
         // abort; surface the original failure instead of the symptom.
         Err(err) if is_write_cancelled_error(&err) && worker_error.is_some() => {
@@ -793,13 +936,7 @@ pub(crate) async fn write_streams_with_capacity(
         return Err(err);
     }
 
-    Ok((
-        adds,
-        WriteStreamMetrics {
-            rows_written,
-            write_time_ms,
-        },
-    ))
+    Ok(written)
 }
 
 /// The lanes for the rows of `plan`: the single `partition` that this process was given, or all.
@@ -848,20 +985,22 @@ fn queued_batches(inputs: usize) -> usize {
     writer_batch_concurrency() / inputs.max(1)
 }
 
-/// Write each lane with `write`, which returns the actions for its files and its time in
-/// milliseconds. The first error stops all writers.
+/// Write each lane with `write`, which returns the actions for its files, its time in
+/// [`DeltaWriter::write`] and the time of its column tasks, both in milliseconds. The first
+/// error stops all writers.
 async fn write_lanes<W, F>(
     mut lanes: WriterLanes,
     write: W,
 ) -> DeltaResult<(Vec<Action>, WriteExecutionPlanMetrics)>
 where
     W: Fn(SendableRecordBatchStream) -> F,
-    F: Future<Output = DeltaResult<(Vec<Action>, u64)>> + Send + 'static,
+    F: Future<Output = DeltaResult<(Vec<Action>, u64, u64)>> + Send + 'static,
 {
     let start = std::time::Instant::now();
     let mut writers = JoinSet::new();
     let mut actions = Vec::new();
     // The writers run at the same time, so the slowest one gives the time of the write.
+    let mut longest_write_ms = 0;
     let mut write_time_ms = 0;
     let mut has_lanes = true;
     while has_lanes || !writers.is_empty() {
@@ -873,16 +1012,17 @@ where
                 None => has_lanes = false,
             },
             Some(written) = writers.join_next() => {
-                let (files, time_ms) = written.map_err(|error| {
+                let (files, write_ms, encoding_ms) = written.map_err(|error| {
                     DeltaTableError::Generic(format!("writer task join error: {error}"))
                 })??;
                 actions.extend(files);
-                write_time_ms = write_time_ms.max(time_ms);
+                longest_write_ms = longest_write_ms.max(write_ms);
+                write_time_ms = write_time_ms.max(writer_time_ms(write_ms, encoding_ms));
             }
         }
     }
     let metrics = WriteExecutionPlanMetrics {
-        scan_time_ms: (start.elapsed().as_millis() as u64).saturating_sub(write_time_ms),
+        scan_time_ms: (start.elapsed().as_millis() as u64).saturating_sub(longest_write_ms),
         write_time_ms,
     };
     Ok((actions, metrics))
@@ -919,7 +1059,7 @@ async fn write_data_plan(
             // The batches that wait are in the lane already.
             let (adds, metrics) = write_streams_with_capacity(vec![lane], store, config, 1).await?;
             let actions = adds.into_iter().map(Action::Add).collect();
-            Ok((actions, metrics.write_time_ms))
+            Ok((actions, metrics.write_time_ms, metrics.encoding_time_ms))
         }
     })
     .await
@@ -1050,8 +1190,8 @@ async fn write_cdc_plan(
                 writer.write(&batch).await?;
                 total_write_ms += wstart.elapsed().as_millis() as u64;
             }
-            let adds = writer.close().await?;
-            Ok::<(Vec<Add>, u64), DeltaTableError>((adds, total_write_ms))
+            let (adds, encoding_ms) = writer.close_timed().await?;
+            Ok::<(Vec<Add>, u64, u64), DeltaTableError>((adds, total_write_ms, encoding_ms))
         });
 
         let cdf_writer_handle = tokio::task::spawn(async move {
@@ -1062,8 +1202,8 @@ async fn write_cdc_plan(
                 writer.write(&batch).await?;
                 total_write_ms += wstart.elapsed().as_millis() as u64;
             }
-            let adds = writer.close().await?;
-            Ok::<(Vec<Add>, u64), DeltaTableError>((adds, total_write_ms))
+            let (adds, encoding_ms) = writer.close_timed().await?;
+            Ok::<(Vec<Add>, u64, u64), DeltaTableError>((adds, total_write_ms, encoding_ms))
         });
 
         let partition_streams = match partition {
@@ -1100,7 +1240,7 @@ async fn write_cdc_plan(
         let normal_join = normal_writer_handle
             .await
             .map_err(|e| DeltaTableError::Generic(format!("normal writer join error: {e}")))?;
-        let (normal_adds, normal_write_ms) = match normal_join {
+        let (normal_adds, normal_write_ms, normal_encoding_ms) = match normal_join {
             Ok(ok) => ok,
             Err(e) => {
                 cdf_writer_handle.abort();
@@ -1117,7 +1257,7 @@ async fn write_cdc_plan(
         let cdf_join = cdf_writer_handle
             .await
             .map_err(|e| DeltaTableError::Generic(format!("cdf writer join error: {e}")))?;
-        let (cdf_adds, cdf_write_ms) = match cdf_join {
+        let (cdf_adds, cdf_write_ms, cdf_encoding_ms) = match cdf_join {
             Ok(ok) => ok,
             Err(e) => {
                 for handle in &worker_handles {
@@ -1141,9 +1281,10 @@ async fn write_cdc_plan(
         let mut cdf_actions = cdf_adds.into_iter().map(add_cdc_file).collect::<Vec<_>>();
         actions.append(&mut cdf_actions);
 
-        let write_time_ms = normal_write_ms + cdf_write_ms;
+        let write_time_ms = writer_time_ms(normal_write_ms, normal_encoding_ms)
+            + writer_time_ms(cdf_write_ms, cdf_encoding_ms);
         let scan_elapsed = scan_start.elapsed().as_millis() as u64;
-        let scan_time_ms = scan_elapsed.saturating_sub(write_time_ms);
+        let scan_time_ms = scan_elapsed.saturating_sub(normal_write_ms + cdf_write_ms);
 
         let metrics = WriteExecutionPlanMetrics {
             scan_time_ms,
@@ -1176,14 +1317,14 @@ async fn write_cdc_plan(
                 write_ms += wstart.elapsed().as_millis() as u64;
             }
 
-            let normal_adds = normal_writer.close().await?;
-            let cdf_adds = cdf_writer.close().await?;
+            let (normal_adds, normal_encoding_ms) = normal_writer.close_timed().await?;
+            let (cdf_adds, cdf_encoding_ms) = cdf_writer.close_timed().await?;
             let actions = normal_adds
                 .into_iter()
                 .map(Action::Add)
                 .chain(cdf_adds.into_iter().map(add_cdc_file))
                 .collect();
-            Ok((actions, write_ms))
+            Ok((actions, write_ms, normal_encoding_ms + cdf_encoding_ms))
         }
     })
     .await

@@ -12,7 +12,7 @@ use parquet::file::properties::WriterProperties;
 use tracing::*;
 
 use super::{PartitionWriter, PartitionWriterConfig, UploadBudget, WriteError};
-use crate::datafile::writer::parallel::ArrowWriterOptions;
+use crate::datafile::writer::parallel::{ArrowWriterOptions, EncodingTime};
 use crate::datafile::{BatchStream, DeltaDataWriter, DeltaWriterProperties};
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::{Add, PartitionsExt};
@@ -98,6 +98,8 @@ pub struct DeltaWriter {
     file_schema: ArrowSchemaRef,
     /// partition writers for individual partitions
     partition_writers: HashMap<Path, PartitionWriter>,
+    /// Time that the column tasks of all partition writers spend on encoding.
+    encoding_time: EncodingTime,
 }
 
 impl DeltaWriter {
@@ -109,6 +111,7 @@ impl DeltaWriter {
             config,
             file_schema,
             partition_writers: HashMap::new(),
+            encoding_time: EncodingTime::default(),
         }
     }
 
@@ -154,7 +157,8 @@ impl DeltaWriter {
             random_prefix,
         )?
         .with_path_prefix(self.config.path_prefix.clone())
-        .with_upload_budget(self.config.upload_budget.clone());
+        .with_upload_budget(self.config.upload_budget.clone())
+        .with_encoding_time(self.encoding_time.clone());
         PartitionWriter::try_with_config(self.object_store.clone(), config)
     }
 
@@ -302,6 +306,16 @@ impl DeltaWriter {
             return Err(e);
         }
         Ok(actions)
+    }
+
+    /// [`close`](Self::close) that also returns the milliseconds that the column tasks of all
+    /// files spent on encoding, or 0 if [`write`](Self::write) encoded the columns itself.
+    // Only the DataFusion write paths call this.
+    #[cfg(feature = "datafusion")]
+    pub(crate) async fn close_timed(self) -> DeltaResult<(Vec<Add>, u64)> {
+        let encoding_time = self.encoding_time.clone();
+        let adds = self.close().await?;
+        Ok((adds, encoding_time.as_millis()))
     }
 }
 

@@ -14,6 +14,7 @@ use tracing::*;
 
 use crate::datafile::writer::WriteError;
 use crate::datafile::writer::file::LazyArrowWriter;
+use crate::datafile::writer::parallel::EncodingTime;
 use crate::datafile::writer::upload_budget::UploadBudget;
 use crate::datafile::{DEFAULT_WRITE_BATCH_SIZE, DataFileWriter, DeltaWriterProperties};
 use crate::errors::{DeltaResult, DeltaTableError};
@@ -70,6 +71,8 @@ pub struct PartitionWriterConfig {
     /// [`UploadBudget`] for closed files still uploading. Cloning the config shares it,
     /// so every file this writer closes draws on one bound.
     pub(super) upload_budget: UploadBudget,
+    /// Time that the column tasks of all files of this config spend on encoding.
+    pub(super) encoding_time: EncodingTime,
 }
 
 impl PartitionWriterConfig {
@@ -102,6 +105,7 @@ impl PartitionWriterConfig {
             max_concurrency_tasks: max_concurrency_tasks.unwrap_or_else(get_max_concurrency_tasks),
             roll_on_row_group_boundary: roll_on_row_group_boundary_default(),
             upload_budget: UploadBudget::for_write(writer_properties.target_file_size()),
+            encoding_time: EncodingTime::default(),
             writer_properties,
         })
     }
@@ -121,6 +125,12 @@ impl PartitionWriterConfig {
     /// configs that are not clones of each other still share one bound.
     pub(crate) fn with_upload_budget(mut self, budget: UploadBudget) -> Self {
         self.upload_budget = budget;
+        self
+    }
+
+    /// Add the encoding time to `encoding_time`, which other configs can share.
+    pub(super) fn with_encoding_time(mut self, encoding_time: EncodingTime) -> Self {
+        self.encoding_time = encoding_time;
         self
     }
 

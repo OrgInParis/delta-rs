@@ -6,7 +6,7 @@
 
 use std::mem;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
@@ -26,6 +26,27 @@ use parquet::file::writer::SerializedFileWriter;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+
+/// Time that column tasks spend on encoding, added up over all tasks that share it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EncodingTime(Arc<AtomicU64>);
+
+impl EncodingTime {
+    /// Run `encode` and add the time it takes.
+    fn measure<T>(&self, encode: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let encoded = encode();
+        let nanos = start.elapsed().as_nanos() as u64;
+        self.0.fetch_add(nanos, Ordering::Relaxed);
+        encoded
+    }
+
+    // Only the DataFusion write paths call this.
+    #[cfg(feature = "datafusion")]
+    pub(super) fn as_millis(&self) -> u64 {
+        self.0.load(Ordering::Relaxed) / 1_000_000
+    }
+}
 
 /// One leaf column of the open row group, encoded by its own task.
 struct ColumnWorker {
@@ -140,6 +161,9 @@ pub(crate) struct ParallelArrowWriter<W: AsyncFileWriter> {
     /// Holds row groups under [`WriterProperties::max_row_group_bytes`]
     byte_bound: ByteBound,
 
+    /// Where the workers add the time they encode
+    encoding_time: EncodingTime,
+
     /// Workers for the open row group; empty until the first write into it.
     workers: Vec<ColumnWorker>,
     buffered_rows: usize,
@@ -152,6 +176,7 @@ impl<W: AsyncFileWriter> ParallelArrowWriter<W> {
         arrow_schema: SchemaRef,
         props: WriterProperties,
         options: Option<ArrowWriterOptions>,
+        encoding_time: EncodingTime,
     ) -> ParquetResult<Self> {
         let mut props = props;
         let options = options.unwrap_or_default();
@@ -182,6 +207,7 @@ impl<W: AsyncFileWriter> ParallelArrowWriter<W> {
             factory: row_group_factory,
             sink_writer,
             schema: arrow_schema,
+            encoding_time,
             workers: Vec::new(),
             buffered_rows: 0,
             next_row_group: 0,
@@ -327,6 +353,7 @@ impl<W: AsyncFileWriter> ParallelArrowWriter<W> {
                     encoded_size.clone(),
                     memory_size.clone(),
                     slices_sender,
+                    self.encoding_time.clone(),
                 );
                 let handle = tokio::spawn(task);
                 ColumnWorker {
@@ -473,10 +500,11 @@ async fn encode_column(
     encoded_size: Arc<AtomicUsize>,
     memory_size: Arc<AtomicUsize>,
     encoded_slices: watch::Sender<usize>,
+    encoding_time: EncodingTime,
 ) -> ParquetResult<ArrowColumnChunk> {
     let mut since_yield = Instant::now();
     while let Some(column) = receiver.recv().await {
-        writer.write(&column)?;
+        encoding_time.measure(|| writer.write(&column))?;
         encoded_size.store(writer.get_estimated_total_bytes(), Ordering::Relaxed);
         memory_size.store(writer.memory_size(), Ordering::Relaxed);
         encoded_slices.send_modify(|encoded_slices| *encoded_slices += 1);
@@ -487,5 +515,5 @@ async fn encode_column(
             since_yield = Instant::now();
         }
     }
-    writer.close()
+    encoding_time.measure(|| writer.close())
 }
