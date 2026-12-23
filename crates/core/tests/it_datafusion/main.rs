@@ -10,6 +10,7 @@ mod command_optimize;
 mod command_restore;
 mod command_vacuum;
 mod commit_info_format;
+mod conditions_without_text;
 mod datafusion_dat;
 mod datafusion_table_provider;
 mod dst_commits;

@@ -1006,8 +1006,7 @@ async fn execute(
     // Predicate will be used for conflict detection
     let commit_predicate = target_subset_filter
         .clone()
-        .map(|filter| commit_predicate_sql(filter, target_alias.as_deref()))
-        .transpose()?;
+        .and_then(|filter| commit_predicate_sql(filter, target_alias.as_deref()));
 
     debug!("Using target subset filter: {commit_predicate:?}");
 
@@ -1233,10 +1232,7 @@ async fn execute(
             };
 
             let action_type = action_type.to_string();
-            let predicate = op
-                .predicate
-                .map(|expr| fmt_expr_to_sql(&expr))
-                .transpose()?;
+            let predicate = op.predicate.map(|expr| describe(&expr));
 
             predicates.push(MergePredicate {
                 action_type,
@@ -1871,17 +1867,14 @@ async fn execute(
 
     // The early filter of a streaming source covers every file that can match.
     let commit_predicate = match source_stats.as_ref().and_then(|stats| stats.early_filter()) {
-        Some(filter) => Some(commit_predicate_sql(
-            filter.clone(),
-            target_alias.as_deref(),
-        )?),
+        Some(filter) => commit_predicate_sql(filter.clone(), target_alias.as_deref()),
         None => commit_predicate,
     };
 
     // Do not make a commit when there are zero updates to the state
     let operation = DeltaOperation::Merge {
         predicate: commit_predicate,
-        merge_predicate: Some(fmt_expr_to_sql(&predicate)?),
+        merge_predicate: Some(describe(&predicate)),
         matched_predicates: match_operations,
         not_matched_predicates: not_match_target_operations,
         not_matched_by_source_predicates: not_match_source_operations,
@@ -1981,13 +1974,19 @@ fn remove_table_alias(expr: Expr, table_alias: &str) -> Expr {
     .data
 }
 
-/// The predicate recorded in the commit for conflict detection.
-fn commit_predicate_sql(filter: Expr, target_alias: Option<&str>) -> DeltaResult<String> {
+/// The predicate recorded in the commit for conflict detection. Without a text the merge counts
+/// as one that reads the whole target.
+fn commit_predicate_sql(filter: Expr, target_alias: Option<&str>) -> Option<String> {
     let filter = match target_alias {
         None => filter,
         Some(alias) => remove_table_alias(filter, alias),
     };
-    fmt_expr_to_sql(&filter)
+    fmt_expr_to_sql(&filter).ok()
+}
+
+/// The text of a condition that the commit only describes.
+fn describe(expr: &Expr) -> String {
+    fmt_expr_to_sql(expr).unwrap_or_else(|_| expr.to_string())
 }
 
 fn normalize_target_subset_filter(target_schema: DFSchemaRef, expr: Expr) -> DeltaResult<Expr> {

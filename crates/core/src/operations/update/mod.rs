@@ -569,8 +569,9 @@ impl std::future::IntoFuture for UpdateBuilder {
                     .transpose()?;
 
                 let predicate = predicate.unwrap_or(lit(true));
+                // Without a text the operation counts as one that reads the whole table
                 let operation = DeltaOperation::Update {
-                    predicate: Some(fmt_expr_to_sql(&predicate)?),
+                    predicate: fmt_expr_to_sql(&predicate).ok(),
                 };
 
                 let (actions, metrics) = execute(

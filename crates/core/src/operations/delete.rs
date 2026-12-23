@@ -332,8 +332,9 @@ impl std::future::IntoFuture for DeleteBuilder {
                     })
                     .transpose()?;
 
+                // Without a text the operation counts as one that reads the whole table
                 let operation = DeltaOperation::Delete {
-                    predicate: predicate.as_ref().map(fmt_expr_to_sql).transpose()?,
+                    predicate: predicate.as_ref().and_then(|p| fmt_expr_to_sql(p).ok()),
                 };
 
                 // A caller-supplied session's parquet options configure the rewrite;
