@@ -701,6 +701,18 @@ async fn get_data_scan_plan(
         DvExecutionState::NotPresent
     };
 
+    let target_partitions = scan_partitions(
+        session,
+        reads_positions || scan_plan.contract.retain_row_index,
+    );
+    if target_partitions == 1 {
+        // One partition reads all files of a store, so files without a deletion vector do not
+        // become an input of their own.
+        for ((store_url, _), uses_dv_cache) in partitioned_files.iter().zip(&mut uses_dv_cache) {
+            *uses_dv_cache = dv_metadata_caches.contains_key(store_url);
+        }
+    }
+
     let files_by_store = partitioned_files
         .into_iter()
         .zip(uses_dv_cache)
@@ -735,10 +747,7 @@ async fn get_data_scan_plan(
         &file_id_field,
         predicate,
         file_pruner.as_ref().map(|pruner| pruner.predicate()),
-        scan_partitions(
-            session,
-            reads_positions || scan_plan.contract.retain_row_index,
-        ),
+        target_partitions,
     )
     .await?;
     let pq_plan = if reads_positions && pq_plan.properties().partitioning.partition_count() > 1 {
@@ -1103,7 +1112,8 @@ async fn get_read_plan(
             .with_statistics(statistics)
             .with_limit(if has_deletion_vectors { None } else { limit })
             .with_expr_adapter(Some(adapter_factory.clone() as _));
-        let builder = if has_deletion_vectors {
+        // DataFusion does not split the files of a scan whose partitioning is set.
+        let builder = if has_deletion_vectors || target_partitions == 1 {
             builder
                 .with_output_partitioning(Some(Partitioning::UnknownPartitioning(file_group_count)))
         } else {
@@ -1302,14 +1312,23 @@ mod tests {
             let rows = RecordBatch::try_from_iter([("id", ids)])?;
             table = table.write([rows]).await?;
         }
+        // Some files of this table have a deletion vector.
+        let path = std::fs::canonicalize("../test/tests/data/cdf-table-with-cdc-and-dvs")?;
+        let url = Url::from_directory_path(path).unwrap();
+        let partly_deleted = DeltaTable::try_from_url(url).await?;
         for work_stealing in [true, false] {
             for provider in [
                 table.table_provider().with_row_index_column("position"),
                 table.table_provider().with_row_offset_column("position"),
+                partly_deleted.table_provider(),
             ] {
-                let mut config = SessionConfig::new().with_target_partitions(4);
-                let execution = &mut config.options_mut().execution;
-                execution.enable_file_stream_work_stealing = work_stealing;
+                // DataFusion splits files of one byte with more than one row.
+                let mut config = SessionConfig::new()
+                    .with_target_partitions(4)
+                    .with_batch_size(1);
+                let options = config.options_mut();
+                options.optimizer.repartition_file_min_size = 1;
+                options.execution.enable_file_stream_work_stealing = work_stealing;
                 let context = SessionContext::new_with_config(config);
                 let plan = context.read_table(provider.await?)?;
                 let plan = plan.create_physical_plan().await?;
