@@ -220,9 +220,10 @@ mod tests {
     #[case::change_data(&[], true)]
     #[case::change_data_of_a_partitioned_table(&["id"], true)]
     #[tokio::test]
-    async fn the_time_of_a_write_contains_the_encoding_of_all_columns(
+    async fn the_time_of_a_write_contains_the_encoding_of_its_columns(
         #[case] partition_columns: &[&str],
         #[case] contains_cdc: bool,
+        #[values(true, false)] parallel: bool,
     ) {
         let mut rows: Vec<(&str, ArrayRef)> = vec![
             ("id", Arc::new(Int64Array::from(vec![1; 250]))),
@@ -242,7 +243,9 @@ mod tests {
             .set_data_page_row_count_limit(100)
             .set_write_batch_size(100)
             .build();
-        let arrow = ArrowWriterOptions::new().with_page_store_factory(Arc::new(page_stores));
+        let arrow = ArrowWriterOptions::new()
+            .with_page_store_factory(Arc::new(page_stores))
+            .with_enable_parallel_encoding(parallel);
         let config = WriteSinkConfig {
             partition_columns: partition_columns.iter().map(ToString::to_string).collect(),
             object_store: write_streams_object_store(),
@@ -251,16 +254,27 @@ mod tests {
             column_mapping: None,
         };
         let context = SessionContext::new().task_ctx();
+        let start = Instant::now();
 
         let (_, metrics) = write_partitions(context, plan, None, config, contains_cdc)
             .await
             .unwrap();
 
+        let elapsed_ms = start.elapsed().as_millis() as u64;
         let encoding_ms = delays_ms.load(Ordering::Relaxed);
         assert!(encoding_ms > 0);
-        assert!(metrics.write_time_ms >= encoding_ms, "{metrics:?}");
-        // On this runtime with one thread, no column is encoded while `write` runs.
-        assert!(metrics.scan_time_ms >= encoding_ms, "{metrics:?}");
+        let (scan_ms, write_ms) = (metrics.scan_time_ms, metrics.write_time_ms);
+        // This runtime has one thread, so the column tasks run one after another.
+        assert!(write_ms <= elapsed_ms, "{metrics:?}");
+        if parallel {
+            // None of them runs while `DeltaWriter::write` does.
+            assert!(write_ms >= encoding_ms, "{metrics:?}");
+            assert!(scan_ms >= encoding_ms, "{metrics:?}");
+        } else {
+            // `DeltaWriter::write` encodes all pages except the last one of each column.
+            assert!(write_ms > 0, "{metrics:?}");
+            assert!(scan_ms + write_ms >= encoding_ms, "{metrics:?}");
+        }
     }
 
     fn write_streams_schema() -> Arc<ArrowSchema> {
