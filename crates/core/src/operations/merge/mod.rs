@@ -36,7 +36,7 @@ use std::time::Instant;
 use arrow_schema::{DataType, Field, SchemaBuilder};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, ScalarValue, TableReference, plan_err};
 use datafusion::datasource::provider_as_source;
 use datafusion::error::Result as DataFusionResult;
@@ -1461,24 +1461,30 @@ async fn execute(
     }
 
     // The rows that the join returns, under names of their own: both sides can have a column with
-    // the same name.
-    let mut join_columns: Vec<(Column, String)> = Vec::new();
+    // the same name. A sub-query refers to the columns of the join by the names that they have
+    // there, so its result is one of the columns.
+    let mut join_columns: Vec<(Expr, String)> = Vec::new();
     for value in &mut write_projection {
-        let renamed = std::mem::take(value).transform_up(|expr| {
-            Ok(match expr {
+        let renamed = std::mem::take(value).transform_down(|expr| {
+            let known = match &expr {
                 Expr::Column(column)
                     if column.name != OPERATION_COLUMN && column.name != PREIMAGE_COLUMN =>
                 {
-                    let known = join_columns.iter().position(|(known, _)| *known == column);
-                    let index = known.unwrap_or(join_columns.len());
-                    let name = format!("__delta_rs_c_{index}");
-                    if known.is_none() {
-                        join_columns.push((column, name.clone()));
-                    }
-                    Transformed::yes(Expr::Column(Column::from_name(name)))
+                    join_columns.iter().position(|(known, _)| *known == expr)
                 }
-                expr => Transformed::no(expr),
-            })
+                Expr::ScalarSubquery(_)
+                | Expr::InSubquery(_)
+                | Expr::Exists(_)
+                | Expr::SetComparison(_) => None,
+                _ => return Ok(Transformed::no(expr)),
+            };
+            let index = known.unwrap_or(join_columns.len());
+            let name = format!("__delta_rs_c_{index}");
+            if known.is_none() {
+                join_columns.push((expr, name.clone()));
+            }
+            let column = Expr::Column(Column::from_name(name));
+            Ok(Transformed::new(column, true, TreeNodeRecursion::Jump))
         })?;
         *value = renamed.data;
     }
@@ -1606,7 +1612,7 @@ async fn execute(
         fields.extend(
             join_columns
                 .into_iter()
-                .map(|(column, name)| Expr::Column(column).alias(name)),
+                .map(|(value, name)| value.alias(name)),
         );
         fields.extend(
             recompute_columns
@@ -8394,6 +8400,101 @@ mod tests {
         ];
         let actual = get_data(&table).await;
         assert_batches_sorted_eq!(&expected, &actual);
+    }
+
+    /// The values of an update and an insert come from sub-queries for each source and target row.
+    #[tokio::test]
+    async fn a_sub_query_refers_to_the_columns_of_both_sides() {
+        use datafusion::functions_aggregate::expr_fn::{count, max};
+        use datafusion::logical_expr::{LogicalPlanBuilder, out_ref_col, scalar_subquery};
+
+        let prices = RecordBatch::try_from_iter(vec![
+            (
+                "item",
+                Arc::new(arrow::array::StringArray::from(vec!["B", "B", "C", "X"])) as _,
+            ),
+            (
+                "price",
+                Arc::new(arrow::array::Int32Array::from(vec![7, 8, 9, 5])) as _,
+            ),
+        ])
+        .unwrap();
+        // For the row whose id is `outer`. The table scan returns text as `Utf8View`.
+        let price = |outer: &str, value: Expr| {
+            let text = match outer {
+                "target.id" => ArrowDataType::Utf8View,
+                _ => ArrowDataType::Utf8,
+            };
+            let prices = SessionContext::new().read_batch(prices.clone()).unwrap();
+            let plan = LogicalPlanBuilder::from(prices.into_unoptimized_plan())
+                .alias("prices")
+                .unwrap()
+                .filter(col("prices.item").eq(out_ref_col(text, outer)))
+                .unwrap()
+                .aggregate(Vec::<Expr>::new(), vec![value])
+                .unwrap()
+                .build()
+                .unwrap();
+            scalar_subquery(Arc::new(plan))
+        };
+
+        for change_data_feed in ["true", "false"] {
+            let table = DeltaTable::new_in_memory()
+                .create()
+                .with_columns(get_delta_schema().fields().cloned())
+                .with_configuration_property(
+                    TableProperty::EnableChangeDataFeed,
+                    Some(change_data_feed),
+                )
+                .await
+                .unwrap();
+            let schema = get_arrow_schema(&None);
+            let table = write_data(table, &schema).await;
+            let (table, metrics) = table
+                .merge(merge_source(schema), col("target.id").eq(col("source.id")))
+                .with_source_alias("source")
+                .with_target_alias("target")
+                .when_matched_update(|update| {
+                    update
+                        .update(
+                            "value",
+                            price("source.id", max(col("prices.price"))) + col("target.value"),
+                        )
+                        .update("modified", col("source.modified"))
+                })
+                .unwrap()
+                .when_not_matched_by_source_update(|update| {
+                    update.update("value", price("target.id", count(lit(1))))
+                })
+                .unwrap()
+                .when_not_matched_insert(|insert| {
+                    insert
+                        .set("id", col("source.id"))
+                        .set("value", price("source.id", max(col("prices.price"))))
+                        .set("modified", col("source.modified"))
+                })
+                .unwrap()
+                .await
+                .unwrap();
+
+            assert_eq!(metrics.num_target_rows_updated, 4);
+            assert_eq!(metrics.num_target_rows_inserted, 1);
+            let actual = get_data(&table).await;
+            assert_batches_sorted_eq!(
+                [
+                    "+----+-------+------------+",
+                    "| id | value | modified   |",
+                    "+----+-------+------------+",
+                    "| A  | 0     | 2021-02-01 |",
+                    "| B  | 18    | 2021-02-02 |",
+                    "| C  | 19    | 2023-07-04 |",
+                    "| D  | 0     | 2021-02-02 |",
+                    "| X  | 5     | 2023-07-04 |",
+                    "+----+-------+------------+",
+                ],
+                &actual
+            );
+        }
     }
 
     #[tokio::test]
