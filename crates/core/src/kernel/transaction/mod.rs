@@ -73,6 +73,7 @@
 //!       │                               │
 //!       └───────────────────────────────┘
 //!</pre>
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -585,6 +586,25 @@ impl CommitData {
         }
     }
 
+    /// Add the parts that depend on the commit before, and return its version.
+    fn succeed(&mut self, succession: Succession) -> Version {
+        self.app_metadata.extend(succession.metadata.clone());
+        if let Some(info) = self.commit_info_mut() {
+            info.info.extend(succession.metadata);
+        }
+        for txn in succession.app_transactions {
+            self.actions.push(Action::Txn(txn.clone()));
+            self.app_transactions.push(txn);
+        }
+        self.actions.extend(
+            succession
+                .domain_metadata
+                .into_iter()
+                .map(Action::DomainMetadata),
+        );
+        succession.predecessor
+    }
+
     /// Obtain the byte representation of the commit.
     pub fn get_bytes(&self) -> Result<bytes::Bytes, TransactionError> {
         let mut jsons = Vec::<String>::new();
@@ -642,6 +662,31 @@ pub struct PostCommitHookProperties {
     cleanup_expired_logs: Option<bool>,
 }
 
+/// The parts of a commit that depend on the commit before it.
+#[derive(Clone, Debug, Default)]
+pub struct Succession {
+    /// The version that these parts were written for. The commit becomes the next version, or
+    /// fails if another commit took it.
+    pub predecessor: Version,
+    /// Added to the metadata of the commit
+    pub metadata: HashMap<String, Value>,
+    /// Added to the application transactions of the commit
+    pub app_transactions: Vec<Transaction>,
+    /// Added to the domain metadata of the commit
+    pub domain_metadata: Vec<DomainMetadata>,
+}
+
+/// Places the commit of an operation after others that run at the same time.
+///
+/// It is asked once, when the operation has written its data files. So several operations on
+/// separate parts of a table can do their work side by side and commit one after another, each
+/// with metadata that is written for the version before it.
+#[async_trait::async_trait]
+pub trait CommitOrder: std::fmt::Debug + Send + Sync {
+    /// Wait for the commits before this one.
+    async fn follow(&self) -> DeltaResult<Succession>;
+}
+
 #[derive(Clone, Debug)]
 /// End user facing interface to be used by operations on the table.
 /// Enable controlling commit behaviour and modifying metadata that is written during a commit.
@@ -652,6 +697,7 @@ pub struct CommitProperties {
     max_retries: usize,
     create_checkpoint: bool,
     cleanup_expired_logs: Option<bool>,
+    order: Option<Arc<dyn CommitOrder>>,
 }
 
 impl Default for CommitProperties {
@@ -663,6 +709,7 @@ impl Default for CommitProperties {
             max_retries: DEFAULT_RETRIES,
             create_checkpoint: true,
             cleanup_expired_logs: None,
+            order: None,
         }
     }
 }
@@ -717,6 +764,16 @@ impl CommitProperties {
         self.cleanup_expired_logs = cleanup_expired_logs;
         self
     }
+
+    /// Commit in the given order.
+    ///
+    /// The commits between the version that the operation read and the predecessor are checked for
+    /// conflicts as usual, except for application transactions and domain metadata: the order
+    /// supplies these for the predecessor. There is no retry behind the predecessor.
+    pub fn with_order(mut self, order: Arc<dyn CommitOrder>) -> Self {
+        self.order = Some(order);
+        self
+    }
 }
 
 impl From<CommitProperties> for CommitBuilder {
@@ -730,6 +787,7 @@ impl From<CommitProperties> for CommitBuilder {
             }),
             app_transaction: value.app_transaction,
             domain_metadata: value.domain_metadata,
+            order: value.order,
             ..Default::default()
         }
     }
@@ -744,6 +802,7 @@ pub struct CommitBuilder {
     max_retries: usize,
     post_commit_hook: Option<PostCommitHookProperties>,
     read_files: Option<Arc<[Add]>>,
+    order: Option<Arc<dyn CommitOrder>>,
 }
 
 impl Default for CommitBuilder {
@@ -756,6 +815,7 @@ impl Default for CommitBuilder {
             max_retries: DEFAULT_RETRIES,
             post_commit_hook: None,
             read_files: None,
+            order: None,
         }
     }
 }
@@ -822,6 +882,7 @@ impl<'a> CommitBuilder {
             data,
             post_commit_hook: self.post_commit_hook,
             read_files: self.read_files,
+            order: self.order,
         }
     }
 }
@@ -834,6 +895,7 @@ pub struct PreCommit<'a> {
     max_retries: usize,
     post_commit_hook: Option<PostCommitHookProperties>,
     read_files: Option<Arc<[Add]>>,
+    order: Option<Arc<dyn CommitOrder>>,
 }
 
 impl<'a> IntoFuture for PreCommit<'a> {
@@ -848,7 +910,7 @@ impl<'a> IntoFuture for PreCommit<'a> {
 impl<'a> PreCommit<'a> {
     /// Prepare the commit but do not finalize it
     pub fn into_prepared_commit_future(self) -> BoxFuture<'a, DeltaResult<PreparedCommit<'a>>> {
-        let this = self;
+        let mut this = self;
 
         // Write delta log entry as temporary file to storage. For the actual commit,
         // the temporary file is moved (atomic rename) to the delta log folder within `commit` function.
@@ -863,6 +925,11 @@ impl<'a> PreCommit<'a> {
         }
 
         Box::pin(async move {
+            let predecessor = match &this.order {
+                Some(order) => Some(this.data.succeed(order.follow().await?)),
+                None => None,
+            };
+
             if let Some(table_reference) = this.table_data {
                 PROTOCOL.can_commit(table_reference, &this.data.actions, &this.data.operation)?;
             }
@@ -889,6 +956,7 @@ impl<'a> PreCommit<'a> {
                 data: this.data,
                 post_commit: this.post_commit_hook,
                 read_files: this.read_files,
+                predecessor,
             })
         })
     }
@@ -904,6 +972,7 @@ pub struct PreparedCommit<'a> {
     max_retries: usize,
     post_commit: Option<PostCommitHookProperties>,
     read_files: Option<Arc<[Add]>>,
+    predecessor: Option<Version>,
 }
 
 impl PreparedCommit<'_> {
@@ -950,6 +1019,7 @@ impl<'a> IntoFuture for PreparedCommit<'a> {
             let post_commit = this.post_commit;
             let max_retries = this.max_retries;
             let read_files = this.read_files;
+            let predecessor = this.predecessor;
 
             // The version of the most recent commit attempt. Every non-success exit aborts that
             // attempt so that temporary commit files and staged commit entries do not leak.
@@ -1003,10 +1073,21 @@ impl<'a> IntoFuture for PreparedCommit<'a> {
                             .get_latest_version(read_snapshot.version())
                             .await?;
 
+                        if predecessor.is_some_and(|version| version != latest_version) {
+                            warn!(
+                                predecessor,
+                                latest_version = latest_version,
+                                "the commit does not follow its predecessor"
+                            );
+                            return Err(
+                                TransactionError::MaxCommitAttempts(max_retries as i32).into()
+                            );
+                        }
+
                         if latest_version > read_snapshot.version() {
                             // If max_retries are set to 0, do not try to use the conflict checker to resolve the conflict
                             // and throw immediately
-                            if max_retries == 0 {
+                            if max_retries == 0 && predecessor.is_none() {
                                 warn!(
                                     base_version = read_snapshot.version(),
                                     latest_version = latest_version,
@@ -1025,6 +1106,22 @@ impl<'a> IntoFuture for PreparedCommit<'a> {
                             );
                             let mut steps = latest_version - read_snapshot.version();
                             let mut conflicts_checked = 0;
+
+                            // The order supplied these for the latest version.
+                            let checked: Cow<'_, [Action]> = match predecessor {
+                                Some(_) => data
+                                    .actions
+                                    .iter()
+                                    .filter(|action| {
+                                        !matches!(
+                                            action,
+                                            Action::Txn(_) | Action::DomainMetadata(_)
+                                        )
+                                    })
+                                    .cloned()
+                                    .collect(),
+                                None => Cow::Borrowed(&data.actions),
+                            };
 
                             // Need to check for conflicts with each version between the read_snapshot and
                             // the latest!
@@ -1060,7 +1157,7 @@ impl<'a> IntoFuture for PreparedCommit<'a> {
                                 let transaction_info = TransactionInfo::try_new(
                                     conflict_read_set,
                                     data.operation.read_predicate(),
-                                    &data.actions,
+                                    &checked,
                                     data.operation.read_whole_table(),
                                 )?
                                 .with_read_files(read_files.as_deref());

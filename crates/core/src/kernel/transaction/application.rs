@@ -2,12 +2,15 @@
 #[cfg(test)]
 mod tests {
     use delta_kernel::table_features::TableFeature;
+    use futures::TryStreamExt as _;
 
     use crate::{
-        DeltaTable, DeltaTableBuilder, DeltaTableError, checkpoints, ensure_table_uri,
+        DeltaResult, DeltaTable, DeltaTableBuilder, DeltaTableError, checkpoints, ensure_table_uri,
         kernel::{
-            Action, DataType, DomainMetadata, Protocol, TableFeatures, Transaction,
-            transaction::{CommitBuilder, CommitProperties, TransactionError},
+            Action, DataType, DomainMetadata, Protocol, TableFeatures, Transaction, Version,
+            transaction::{
+                CommitBuilder, CommitOrder, CommitProperties, Succession, TransactionError,
+            },
         },
         protocol::{DeltaOperation, SaveMode},
         writer::test_utils::get_record_batch,
@@ -306,5 +309,176 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(checkpointed.as_deref(), Some("{\"position\":1}"));
+    }
+
+    /// A commit that follows the version it is told, with the position and the transaction of
+    /// that version.
+    #[derive(Debug)]
+    struct After(tokio::sync::watch::Receiver<Option<Version>>);
+
+    #[async_trait::async_trait]
+    impl CommitOrder for After {
+        async fn follow(&self) -> DeltaResult<Succession> {
+            let mut made = self.0.clone();
+            let predecessor = made.wait_for(Option::is_some).await;
+            let predecessor = predecessor
+                .ok()
+                .and_then(|version| *version)
+                .ok_or_else(|| DeltaTableError::generic("the commit before failed"))?;
+            let mut position = domain("position");
+            position.configuration = predecessor.to_string();
+            Ok(Succession {
+                predecessor,
+                metadata: [("after".to_owned(), predecessor.into())].into(),
+                app_transactions: vec![Transaction::new("writer", predecessor as i64)],
+                domain_metadata: vec![position],
+            })
+        }
+    }
+
+    /// A table with two partitions of `modified`, at version 1
+    async fn partitioned() -> DeltaTable {
+        DeltaTable::new_in_memory()
+            .write(vec![get_record_batch(None, false)])
+            .with_partition_columns(["modified"])
+            .await
+            .unwrap()
+            .add_feature()
+            .with_feature(TableFeatures::DomainMetadata)
+            .with_allow_protocol_versions_increase(true)
+            .await
+            .unwrap()
+    }
+
+    async fn increment(
+        table: &DeltaTable,
+        day: &str,
+        made: &tokio::sync::watch::Receiver<Option<Version>>,
+    ) -> DeltaResult<DeltaTable> {
+        let order = std::sync::Arc::new(After(made.clone()));
+        table
+            .clone()
+            .update()
+            .with_predicate(format!("modified = '{day}'"))
+            .with_update("value", "value + 100")
+            .with_commit_properties(
+                CommitProperties::default()
+                    .with_max_retries(0)
+                    .with_order(order),
+            )
+            .await
+            .map(|(table, _)| table)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn operations_side_by_side_commit_in_their_order() {
+        let table = partitioned().await;
+        let (first_made, first) = tokio::sync::watch::channel(Some(1));
+        let (second_made, second) = tokio::sync::watch::channel(None);
+
+        // The second operation reads version 1, as the first one does.
+        let follower = {
+            let table = table.clone();
+            tokio::spawn(async move { increment(&table, "2021-02-02", &second).await })
+        };
+        let leader = increment(&table, "2021-02-01", &first).await.unwrap();
+        assert_eq!(leader.version(), Some(2));
+        assert!(!follower.is_finished());
+        second_made.send(leader.version()).unwrap();
+        let mut both = follower.await.unwrap().unwrap();
+        drop(first_made);
+
+        assert_eq!(both.version(), Some(3));
+        for _ in 0..2 {
+            let state = both.snapshot().unwrap();
+            let position = state.domain_metadata(&both.log_store(), "position").await;
+            assert_eq!(position.unwrap().as_deref(), Some("2"));
+            let writer = state
+                .transaction_version(both.log_store().as_ref(), "writer")
+                .await;
+            assert_eq!(writer.unwrap(), Some(2));
+            let values = values(&both).await;
+            assert!(values.iter().all(|value| *value > 100), "{values:?}");
+            // What the operation returns is what a reader finds.
+            both = DeltaTable::new(both.log_store());
+            both.load().await.unwrap();
+        }
+        let last = both.history(Some(1)).try_next().await.unwrap().unwrap();
+        assert_eq!(last.info["after"], serde_json::json!(2));
+        assert_eq!(last.read_version, Some(1));
+    }
+
+    async fn values(table: &DeltaTable) -> Vec<i32> {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int32Type;
+        let session = datafusion::prelude::SessionContext::new();
+        let provider = table.table_provider().await.unwrap();
+        let rows = session.read_table(provider).unwrap();
+        let batches = rows.select_columns(&["value"]).unwrap().collect().await;
+        batches
+            .unwrap()
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_commit_in_order_still_checks_for_conflicts() {
+        let table = partitioned().await;
+        let (_made, first) = tokio::sync::watch::channel(Some(1));
+        let (_made, second) = tokio::sync::watch::channel(Some(2));
+        increment(&table, "2021-02-01", &first).await.unwrap();
+        // It changes the files that the commit before replaced.
+        let error = increment(&table, "2021-02-01", &second).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                DeltaTableError::Transaction {
+                    source: TransactionError::CommitConflict(_)
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_commit_follows_its_predecessor_or_fails() {
+        let table = partitioned().await;
+        let latest = |table: &DeltaTable| {
+            let log = table.log_store();
+            async move { log.get_latest_version(0).await.unwrap() }
+        };
+        for predecessor in [0, 1, 3] {
+            // Version 2 is made by a writer that the order does not know.
+            let (_made, order) = tokio::sync::watch::channel(Some(predecessor));
+            if predecessor == 1 {
+                let (_made, first) = tokio::sync::watch::channel(Some(1));
+                increment(&table, "2021-02-01", &first).await.unwrap();
+            }
+            let before = latest(&table).await;
+            let error = increment(&table, "2021-02-02", &order).await.unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    DeltaTableError::Transaction {
+                        source: TransactionError::MaxCommitAttempts(_)
+                    }
+                ),
+                "{predecessor}: {error:?}"
+            );
+            assert_eq!(latest(&table).await, before, "{predecessor}");
+        }
+
+        let (made, order) = tokio::sync::watch::channel(None);
+        drop(made);
+        let error = increment(&table, "2021-02-02", &order).await.unwrap_err();
+        assert!(error.to_string().contains("the commit before failed"));
+        assert_eq!(latest(&table).await, 2);
     }
 }
