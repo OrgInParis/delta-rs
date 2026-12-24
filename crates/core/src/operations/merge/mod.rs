@@ -52,7 +52,9 @@ use datafusion::logical_expr::{
     Extension, LogicalPlan, LogicalPlanBuilder, UNNAMED_TABLE, UserDefinedLogicalNode,
 };
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::metrics::{MetricBuilder, MetricsSet};
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion::{
     execution::context::SessionState, physical_plan::ExecutionPlan, prelude::DataFrame,
@@ -70,6 +72,7 @@ use serde::Serialize;
 use tracing::*;
 
 use self::barrier::{MergeBarrier, MergeBarrierExec};
+use self::output::{MergeOutputExec, rows_by_partition};
 use self::rows::{MergeRows, MergeRowsExec, Rows};
 use self::source_stats::{SourceStats, SourceStatsCollector, SourceStatsExec};
 use self::validation::{
@@ -85,9 +88,10 @@ use crate::delta_datafusion::physical::{
 use crate::delta_datafusion::planner::DeltaPlanner;
 use crate::delta_datafusion::utils::coerce_predicate_literals;
 use crate::delta_datafusion::{
-    DataFusionMixins, DeltaColumn, DeltaScanExec, DeltaScanNext, SessionFallbackPolicy,
-    SessionResolveContext, create_session, normalize_path_as_file_id, resolve_file_column_name,
-    resolve_session_state, update_datafusion_session,
+    DataFusionMixins, DeltaColumn, DeltaScanExec, DeltaScanNext, RowSelection,
+    SessionFallbackPolicy, SessionResolveContext, StoredRows, create_session,
+    normalize_path_as_file_id, resolve_file_column_name, resolve_session_state,
+    update_datafusion_session,
 };
 use crate::delta_datafusion::{Expression, into_expr, maybe_into_expr};
 use crate::kernel::schema::cast::{merge_arrow_field, merge_arrow_schema};
@@ -111,6 +115,9 @@ use delta_kernel::table_features::ColumnMappingMode;
 
 pub(crate) mod barrier;
 mod filter;
+#[cfg(test)]
+mod matched_rows_tests;
+pub(crate) mod output;
 pub(crate) mod rows;
 mod source_stats;
 pub(crate) mod validation;
@@ -145,6 +152,7 @@ const TARGET_FILES_PRUNED_METRIC_LEGACY: &str = "files_pruned";
 const SOURCE_COUNT_ID: &str = "merge_source_count";
 const TARGET_COUNT_ID: &str = "merge_target_count";
 const OUTPUT_COUNT_ID: &str = "merge_output_count";
+const COPIED_COUNT_ID: &str = "merge_copied_count";
 
 /// Merge records into a Delta Table.
 pub struct MergeBuilder {
@@ -170,6 +178,8 @@ pub struct MergeBuilder {
     streaming_filter_buffer: usize,
     /// The part of the target that holds every row the merge can touch, if the caller states it
     target_filter: Option<Expression>,
+    /// The target rows that source rows match, if the caller knows them
+    matched_rows: Option<Arc<StoredRows>>,
     /// Enable merge schema evolution
     merge_schema: bool,
     /// Delta object store for handling data files
@@ -217,6 +227,7 @@ impl MergeBuilder {
             streaming: false,
             streaming_filter_buffer: DEFAULT_STREAMING_FILTER_BUFFER,
             target_filter: None,
+            matched_rows: None,
         }
     }
 
@@ -499,6 +510,26 @@ impl MergeBuilder {
     /// their source rows again.
     pub fn with_target_filter<E: Into<Expression>>(mut self, filter: E) -> Self {
         self.target_filter = Some(filter.into());
+        self
+    }
+
+    /// State the target rows that source rows match, as a scan of this version of the table
+    /// returns their places.
+    ///
+    /// The merge then joins the source with these rows only, and copies the other rows of their
+    /// files directly from the old files into new ones. Without this, all rows of these files pass
+    /// the join and are distributed twice, once for the join and once by file. That is most of the
+    /// work of a merge that changes a few rows of a file. If most rows of the files match, the
+    /// merge costs more this way, because it reads the files twice.
+    ///
+    /// `rows` must hold every row of the table that a source row matches. The merge inserts the
+    /// source rows of a match that is missing. The files of the rows are always rewritten, also if
+    /// no clause changes a row of them.
+    ///
+    /// A merge with a `WHEN NOT MATCHED BY SOURCE` clause or with schema evolution does not use
+    /// `rows`. The log must hold the number of rows of the files.
+    pub fn with_matched_rows(mut self, rows: StoredRows) -> Self {
+        self.matched_rows = Some(Arc::new(rows));
         self
     }
 
@@ -813,6 +844,11 @@ pub(crate) fn metric_observer(id: &str) -> Option<MetricObserverFunction> {
                 .global_counter(TARGET_COUNT_METRIC)
                 .add(batch.num_rows());
         }),
+        COPIED_COUNT_ID => Some(|batch, metrics| {
+            MetricBuilder::new(metrics)
+                .global_counter(TARGET_COPY_METRIC)
+                .add(batch.num_rows());
+        }),
         OUTPUT_COUNT_ID => Some(|batch, metrics| {
             for (metric, column) in [
                 (TARGET_INSERTED_METRIC, TARGET_INSERT_COLUMN),
@@ -850,7 +886,7 @@ fn build_merge_barrier_validation_plan(
     });
 
     if needs_duplicate_match_validation {
-        build_duplicate_match_validation_plan(merge_barrier, state, ops, file_column)
+        build_duplicate_match_validation_plan(merge_barrier, state, ops, file_column, None)
     } else {
         Ok(merge_barrier)
     }
@@ -870,6 +906,7 @@ async fn execute(
     streaming: bool,
     streaming_filter_buffer: usize,
     target_filter: Option<Expression>,
+    matched_rows: Option<Arc<StoredRows>>,
     source_alias: Option<String>,
     target_alias: Option<String>,
     merge_schema: bool,
@@ -1056,6 +1093,8 @@ async fn execute(
     let needs_duplicate_match_validation =
         !match_operations.is_empty() || !not_match_source_operations.is_empty();
 
+    let matched_rows =
+        matched_rows.filter(|_| not_match_source_operations.is_empty() && !merge_schema);
     let target_provider = {
         let mut builder = DeltaScanNext::builder()
             .with_eager_snapshot(snapshot.clone())
@@ -1063,8 +1102,15 @@ async fn execute(
             .with_session(state.clone().into())
             .with_file_column(file_column.as_str());
 
+        if let Some(rows) = &matched_rows {
+            builder = builder.with_stored_rows(Arc::clone(rows), RowSelection::Named);
+        }
+
         if needs_duplicate_match_validation {
-            builder = builder.with_row_index_column(TARGET_ROW_ORDINAL_IN_FILE_COLUMN);
+            builder = match &matched_rows {
+                Some(_) => builder.with_row_offset_column(TARGET_ROW_ORDINAL_IN_FILE_COLUMN),
+                None => builder.with_row_index_column(TARGET_ROW_ORDINAL_IN_FILE_COLUMN),
+            };
         }
 
         if !file_skipping_predicates.is_empty() {
@@ -1606,7 +1652,12 @@ async fn execute(
             col(TARGET_COPY_COLUMN),
         ];
         if needs_duplicate_match_validation {
-            fields.push(col(TARGET_ROW_ORDINAL_IN_FILE_COLUMN));
+            let ordinal = col(TARGET_ROW_ORDINAL_IN_FILE_COLUMN);
+            fields.push(match &matched_rows {
+                // The offset of a row starts at zero.
+                Some(_) => (ordinal + lit(1_u64)).alias(TARGET_ROW_ORDINAL_IN_FILE_COLUMN),
+                None => ordinal,
+            });
         }
 
         fields.extend(
@@ -1625,13 +1676,23 @@ async fn execute(
             .build()?
     };
 
-    let merge_output = build_merge_barrier_validation_plan(
-        new_columns,
-        &state,
-        &ops,
-        Arc::clone(&file_column),
-        needs_duplicate_match_validation,
-    )?;
+    let merge_output = match &matched_rows {
+        None => build_merge_barrier_validation_plan(
+            new_columns,
+            &state,
+            &ops,
+            Arc::clone(&file_column),
+            needs_duplicate_match_validation,
+        )?,
+        Some(rows) if needs_duplicate_match_validation => build_duplicate_match_validation_plan(
+            new_columns,
+            &state,
+            &ops,
+            Arc::clone(&file_column),
+            rows.files().min(),
+        )?,
+        Some(_) => new_columns,
+    };
 
     // We should observe the metrics before we union the merge plan with the cdf_merge plan
     // so that we get the metrics only for the merge plan.
@@ -1715,18 +1776,71 @@ async fn execute(
     }
 
     let merge_final = &projected.into_unoptimized_plan();
-    let write = state.create_physical_plan(merge_final).await?;
+    let mut write = state.create_physical_plan(merge_final).await?;
+
+    if let Some(rows) = &matched_rows {
+        let values: Vec<_> = merge_final
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| {
+                let value = if field.name() == CDC_COLUMN_NAME {
+                    lit("copy")
+                } else {
+                    Expr::Column(Column::from_name(field.name()))
+                };
+                cast(value, field.data_type().clone()).alias(field.name())
+            })
+            .collect();
+        // Each scan is one partition, which an exchange above it would take apart.
+        let mut state = state.clone();
+        let optimizer = &mut state.config_mut().options_mut().optimizer;
+        optimizer.enable_round_robin_repartition = false;
+        let mut copied = Vec::new();
+        for rows in rows_by_partition(&write, rows)? {
+            if rows.is_empty() {
+                copied.push(Arc::new(EmptyExec::new(write.schema())) as Arc<dyn ExecutionPlan>);
+                continue;
+            }
+            let scan = DeltaScanNext::builder()
+                .with_eager_snapshot(snapshot.clone())
+                .with_log_store(log_store.clone())
+                .with_session(state.clone().into())
+                .with_stored_rows(Arc::new(rows), RowSelection::Others)
+                .await?;
+            let scan =
+                LogicalPlanBuilder::scan(target_name.clone(), provider_as_source(scan), None)?
+                    .build()?;
+            let scan = DataFrame::new(state.clone(), scan).select(values.clone())?;
+            copied.push(scan.create_physical_plan().await?);
+        }
+        let copied = MetricObserverExec::new(
+            COPIED_COUNT_ID.into(),
+            UnionExec::try_new(copied)?,
+            metric_observer(COPIED_COUNT_ID)
+                .ok_or_else(|| DeltaTableError::generic("no function for the copied rows"))?,
+        );
+        write = Arc::new(MergeOutputExec::try_new(write, Arc::new(copied))?);
+    }
 
     let err = || DeltaTableError::Generic("Unable to locate expected metric node".into());
     let source_count = find_metric_node(SOURCE_COUNT_ID, &write).ok_or_else(err)?;
     let target_count = find_metric_node(TARGET_COUNT_ID, &write).ok_or_else(err)?;
     let op_count = find_metric_node(OUTPUT_COUNT_ID, &write).ok_or_else(err)?;
-    let barrier = find_node::<MergeBarrierExec>(&write).ok_or_else(err)?;
+    let copied_count = find_metric_node(COPIED_COUNT_ID, &write);
+    let barrier = match &matched_rows {
+        Some(_) => None,
+        None => Some(find_node::<MergeBarrierExec>(&write).ok_or_else(err)?),
+    };
 
     // Prefer target-branch scan metrics.
-    let scan_count = find_node::<DeltaScanExec>(&target_count)
+    let scan_count = match find_node::<DeltaScanExec>(&target_count)
         .or_else(|| find_node::<DeltaScanExec>(&write))
-        .ok_or_else(err)?;
+    {
+        // The source matches no row, so no file is read.
+        None if matched_rows.is_some() => None,
+        scan => Some(scan.ok_or_else(err)?),
+    };
 
     let (mut actions, write_plan_metrics) = write_execution_plan_v2(
         snapshot.table_configuration(),
@@ -1747,10 +1861,15 @@ async fn execute(
     metrics.scan_time_ms = write_plan_metrics.scan_time_ms;
     metrics.num_target_files_added = actions.len();
 
-    let survivors = barrier
-        .downcast_ref::<MergeBarrierExec>()
-        .unwrap()
-        .survivors();
+    // The files that the merge has rewritten
+    let survivors = match (&matched_rows, &barrier) {
+        (Some(rows), _) => Arc::new(rows.files().map(str::to_owned).collect()),
+        (None, Some(barrier)) => barrier
+            .downcast_ref::<MergeBarrierExec>()
+            .ok_or_else(err)?
+            .survivors(),
+        (None, None) => return Err(err()),
+    };
 
     let table_root = snapshot.table_configuration().table_root().clone();
 
@@ -1772,13 +1891,18 @@ async fn execute(
 
     let source_count_metrics = source_count.metrics().unwrap();
     let target_count_metrics = op_count.metrics().unwrap();
-    let scan_count_metrics = scan_count.metrics().unwrap();
+    let scan_count_metrics = scan_count
+        .and_then(|scan| scan.metrics())
+        .unwrap_or_default();
 
     metrics.num_source_rows = get_metric(&source_count_metrics, SOURCE_COUNT_METRIC);
     metrics.num_target_rows_inserted = get_metric(&target_count_metrics, TARGET_INSERTED_METRIC);
     metrics.num_target_rows_updated = get_metric(&target_count_metrics, TARGET_UPDATED_METRIC);
     metrics.num_target_rows_deleted = get_metric(&target_count_metrics, TARGET_DELETED_METRIC);
     metrics.num_target_rows_copied = get_metric(&target_count_metrics, TARGET_COPY_METRIC);
+    if let Some(copied) = copied_count.and_then(|copied| copied.metrics()) {
+        metrics.num_target_rows_copied += get_metric(&copied, TARGET_COPY_METRIC);
+    }
     metrics.num_output_rows = metrics.num_target_rows_inserted
         + metrics.num_target_rows_updated
         + metrics.num_target_rows_copied;
@@ -2103,6 +2227,7 @@ impl std::future::IntoFuture for MergeBuilder {
                     this.streaming,
                     this.streaming_filter_buffer,
                     this.target_filter,
+                    this.matched_rows,
                     this.source_alias,
                     this.target_alias,
                     this.merge_schema,
@@ -3307,6 +3432,7 @@ mod tests {
             &state,
             &ops,
             Arc::new(PATH_COLUMN.to_string()),
+            None,
         )
         .expect("duplicate validation plan builds");
 

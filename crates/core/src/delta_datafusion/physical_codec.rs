@@ -34,6 +34,7 @@ use crate::operations::{
     merge::{
         self,
         barrier::MergeBarrierExec,
+        output::MergeOutputExec,
         rows::{MergeRowsExec, Rows},
         validation::MergeValidationExec,
     },
@@ -48,7 +49,7 @@ use crate::operations::{
 const MAGIC: &[u8] = b"DELTA-EXEC\0";
 
 /// Changes with every change of the format. Only the same version is decoded.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 
 #[derive(Serialize, Deserialize)]
 enum Operator {
@@ -80,6 +81,7 @@ enum Operator {
     MergeRows {
         rows: Vec<Rows>,
     },
+    MergeOutput,
     Observer {
         id: String,
         observation_id: Uuid,
@@ -178,6 +180,8 @@ impl DeltaExecutionCodec {
             Operator::MergeRows {
                 rows: node.rows().to_vec(),
             }
+        } else if plan.is::<MergeOutputExec>() {
+            Operator::MergeOutput
         } else if let Some(node) = plan.downcast_ref::<MetricObserverExec>() {
             observer_function(node.id())?;
             Operator::Observer {
@@ -280,6 +284,13 @@ impl DeltaExecutionCodec {
                 ))
             }
             Operator::MergeRows { rows } => Arc::new(MergeRowsExec::new(input()?, rows)),
+            Operator::MergeOutput => match inputs {
+                [changed, copied] => Arc::new(MergeOutputExec::try_new(
+                    Arc::clone(changed),
+                    Arc::clone(copied),
+                )?),
+                _ => return Err(invalid("the output of a merge requires two inputs")),
+            },
             Operator::Observer { id, observation_id } => {
                 let function = observer_function(&id)?;
                 Arc::new(
@@ -504,6 +515,28 @@ mod tests {
         assert_eq!(received.rows(), rows);
     }
 
+    #[test]
+    fn the_output_of_a_merge_keeps_both_inputs() {
+        let output = MergeOutputExec::try_new(input(&[1]), input(&[2, 3])).unwrap();
+
+        let received = received(output);
+
+        assert!(received.is::<MergeOutputExec>());
+        assert_eq!(received.children().len(), 2);
+        let bytes = Operator::MergeOutput.to_bytes().unwrap();
+        let error = DeltaExecutionCodec
+            .decode(
+                &bytes,
+                &[input(&[1])],
+                &TaskContext::default(),
+                &DefaultPhysicalProtoConverter {},
+                &DeltaExecutionCodec,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("requires two inputs"), "{error}");
+    }
+
     #[tokio::test]
     async fn an_observer_counts_in_another_process() {
         for (name, metric) in [
@@ -575,7 +608,7 @@ mod tests {
             (MAGIC, "missing version"),
             (
                 &other_version,
-                "the plan has version 3 of the format, and this process has version 5",
+                "the plan has version 3 of the format, and this process has version 6",
             ),
             (&no_operator, "expected value at line 1 column 2"),
         ] {

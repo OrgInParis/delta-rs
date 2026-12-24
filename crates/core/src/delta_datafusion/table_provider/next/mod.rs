@@ -25,7 +25,7 @@
 //! - planning the physical data file reads based on Datafusion's abstractions
 //! - applying Delta features by transforming the physical data into the table's logical schema
 //!
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::{borrow::Cow, fmt, sync::Arc};
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -480,6 +480,64 @@ impl SnapshotWrapper {
     }
 }
 
+/// Rows of a table by their place in its data files.
+///
+/// Each file goes by the path that the [file column] of a scan returns, each row by the value of
+/// its [row offset column].
+///
+/// [file column]: crate::delta_datafusion::TableProviderBuilder::with_file_column
+/// [row offset column]: crate::delta_datafusion::TableProviderBuilder::with_row_offset_column
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredRows(HashMap<String, Vec<u64>>);
+
+impl StoredRows {
+    /// Whether no row is named.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The files of the rows.
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+
+    /// The rows of `file` that are named.
+    pub fn of_file(&self, file: &str) -> &[u64] {
+        self.0.get(file).map_or(&[], Vec::as_slice)
+    }
+
+    /// Name `rows` as the rows of `file`.
+    pub(crate) fn insert(&mut self, file: String, rows: Vec<u64>) {
+        self.0.insert(file, rows);
+    }
+}
+
+impl<S: Into<String>> FromIterator<(S, u64)> for StoredRows {
+    fn from_iter<T: IntoIterator<Item = (S, u64)>>(rows: T) -> Self {
+        let mut files: HashMap<String, Vec<u64>> = HashMap::new();
+        for (file, row) in rows {
+            files.entry(file.into()).or_default().push(row);
+        }
+        Self(files)
+    }
+}
+
+impl fmt::Debug for StoredRows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let rows: usize = self.0.values().map(Vec::len).sum();
+        write!(f, "StoredRows({rows} rows of {} files)", self.0.len())
+    }
+}
+
+/// Which rows a scan of the files of [`StoredRows`] returns.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) enum RowSelection {
+    /// The rows that are named.
+    Named,
+    /// All others.
+    Others,
+}
+
 /// An executable, serializable Delta table scan.
 ///
 /// `DeltaScan` captures everything needed to read a consistent set of data files from a
@@ -505,6 +563,8 @@ pub struct DeltaScan {
     runtime_file_filter: Option<RuntimeFileFilter>,
     #[serde(skip)]
     seed_rows: Option<Arc<[(usize, usize)]>>,
+    #[serde(default)]
+    stored_rows: Option<(Arc<StoredRows>, RowSelection)>,
 }
 
 /// Deletion vector selection for one data file.
@@ -549,6 +609,7 @@ impl DeltaScan {
             file_selection: None,
             runtime_file_filter: None,
             seed_rows: None,
+            stored_rows: None,
         })
     }
 
@@ -595,6 +656,15 @@ impl DeltaScan {
     pub fn with_file_selection(mut self, selection: FileSelection) -> Self {
         self.file_selection = Some(selection);
         self
+    }
+
+    /// Read only the files of `rows`, and of them the rows that `selection` states.
+    ///
+    /// The log must hold the number of rows of these files.
+    pub(crate) fn with_stored_rows(self, rows: Arc<StoredRows>, selection: RowSelection) -> Self {
+        let mut scan = self.with_file_paths(rows.files());
+        scan.stored_rows = Some((rows, selection));
+        scan
     }
 
     // Overwrite removes all active files. Add new scan restrictions here.
@@ -799,6 +869,7 @@ impl TableProvider for DeltaScan {
             engine,
             limit,
             resolved_file_selection.as_ref(),
+            self.stored_rows.as_ref(),
             self.runtime_file_filter.as_ref(),
         )
         .await

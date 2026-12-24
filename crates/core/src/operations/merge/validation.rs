@@ -10,8 +10,8 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::context::SessionState;
 use datafusion::logical_expr::{
-    Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore, col,
-    conditional_expressions::CaseBuilder, lit,
+    Expr, ExprSchemable, Extension, LogicalPlan, UserDefinedLogicalNodeCore, cast, col,
+    conditional_expressions::CaseBuilder, lit, when,
 };
 use datafusion::physical_expr::Distribution;
 use datafusion::physical_plan::{
@@ -417,11 +417,14 @@ impl RecordBatchStream for MergeValidationStream {
     }
 }
 
+/// `new_rows_file` is a file that the rows without a target row go with. Else they are distributed
+/// like the rows of one more file.
 pub(super) fn build_duplicate_match_validation_plan(
     input: LogicalPlan,
     state: &SessionState,
     ops: &[(Assignments, OperationType, MatchParticipationClass)],
     file_column: Arc<String>,
+    new_rows_file: Option<&str>,
 ) -> DataFusionResult<LogicalPlan> {
     let mut cardinality_when = Vec::with_capacity(ops.len());
     let mut cardinality_then = Vec::with_capacity(ops.len());
@@ -443,10 +446,19 @@ pub(super) fn build_duplicate_match_validation_plan(
         .with_column(TARGET_MATCH_CARDINALITY_CLASS_COLUMN, cardinality_class)?
         .into_unoptimized_plan();
 
+    let file = col(file_column.as_str());
+    let file_expr = match new_rows_file {
+        Some(new_rows_file) => {
+            let data_type = file.get_type(input.schema())?;
+            let new_rows_file = cast(lit(new_rows_file), data_type);
+            when(file.clone().is_null(), new_rows_file).otherwise(file)?
+        }
+        None => file,
+    };
     let validated = LogicalPlan::Extension(Extension {
         node: Arc::new(MergeValidation {
             input,
-            file_expr: col(file_column.as_str()),
+            file_expr,
             file_column: Arc::clone(&file_column),
             row_ordinal_column: Arc::new(TARGET_ROW_ORDINAL_IN_FILE_COLUMN.to_string()),
         }),

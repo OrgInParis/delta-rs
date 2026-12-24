@@ -85,7 +85,7 @@ pub(crate) use self::plan::{
 use self::replay::{ScanFileContext, ScanFileStream};
 pub(crate) use self::runtime_filter::RuntimeFileFilter;
 use self::runtime_filter::RuntimeScanFilePruner;
-use super::{FileSelection, ResolvedFileSelection};
+use super::{FileSelection, ResolvedFileSelection, RowSelection, StoredRows};
 use crate::{
     DeltaTableError,
     delta_datafusion::{
@@ -133,6 +133,57 @@ struct ReplayedScanFiles {
     files_scanned: Gauge,
 }
 
+impl ReplayedScanFiles {
+    /// Mask the rows of the files that `selection` leaves out, together with the rows that a
+    /// deletion vector masks.
+    fn select(&mut self, rows: &StoredRows, selection: RowSelection) -> Result<()> {
+        for (index, file) in self.files.iter().enumerate() {
+            let id = compact_internal_file_id(index);
+            // The file column of a scan holds the location, too.
+            let named = rows.of_file(file.meta.location.as_str());
+            let count = file
+                .num_records
+                .and_then(|count| usize::try_from(count).ok());
+            let Some(count) = count else {
+                return plan_err!(
+                    "Missing numRecords for a file whose rows are selected: {}",
+                    super::redact_url_for_error(&file.meta.location)
+                );
+            };
+            let mut stored = self.dvs.remove(&id).unwrap_or_default();
+            stored.resize(count.max(stored.len()), true);
+            let mask = select_rows(stored, named, selection).ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "A selected row is not in its file: {}",
+                    super::redact_url_for_error(&file.meta.location)
+                ))
+            })?;
+            self.dvs.insert(id, mask);
+        }
+        Ok(())
+    }
+}
+
+/// The rows of `stored` that `selection` keeps. None if a row of `named` is not in `stored`.
+fn select_rows(mut stored: Vec<bool>, named: &[u64], selection: RowSelection) -> Option<Vec<bool>> {
+    let mut mask = match selection {
+        RowSelection::Named => vec![false; stored.len()],
+        RowSelection::Others => Vec::new(),
+    };
+    for row in named {
+        let row = usize::try_from(*row).ok()?;
+        let keep = std::mem::take(stored.get_mut(row)?);
+        if let Some(named) = mask.get_mut(row) {
+            // A row that is named twice is no longer in `stored` the second time.
+            *named |= keep;
+        }
+    }
+    Some(match selection {
+        RowSelection::Named => mask,
+        RowSelection::Others => stored,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execution_plan(
     config: &DeltaScanConfig,
@@ -142,17 +193,18 @@ pub(super) async fn execution_plan(
     engine: Arc<dyn Engine>,
     limit: Option<usize>,
     file_selection: Option<&ResolvedFileSelection>,
+    stored_rows: Option<&(Arc<StoredRows>, RowSelection)>,
     runtime_filter: Option<&RuntimeFileFilter>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     if let Some(selection) = file_selection
         && selection.active_file_ids.is_empty()
     {
         return Ok(Arc::new(EmptyExec::new(
-            scan_plan.contract.result_schema.clone(),
+            scan_plan.contract.output_schema.clone(),
         )));
     }
 
-    let replayed = replay_files(
+    let mut replayed = replay_files(
         Arc::clone(&engine),
         &scan_plan,
         config.clone(),
@@ -160,6 +212,9 @@ pub(super) async fn execution_plan(
         file_selection,
     )
     .await?;
+    if let Some((rows, selection)) = stored_rows {
+        replayed.select(rows, *selection)?;
+    }
 
     let file_id_field = scan_plan.contract.file_id_field.clone();
     if scan_plan.is_metadata_only() && !scan_plan.contract.retain_row_index {
@@ -1289,6 +1344,59 @@ mod tests {
     use super::{plan::build_parquet_predicate_schema, *};
 
     #[test]
+    fn selected_rows_leave_out_deleted_ones() {
+        let stored = || vec![true, false, true, true];
+        let select = |named: &[u64], selection| select_rows(stored(), named, selection);
+        assert_eq!(
+            select(&[0, 1, 3], RowSelection::Named),
+            Some(vec![true, false, false, true])
+        );
+        assert_eq!(
+            select(&[0, 1, 3], RowSelection::Others),
+            Some(vec![false, false, true, false])
+        );
+        for selection in [RowSelection::Named, RowSelection::Others] {
+            assert_eq!(
+                select(&[0, 0, 1, 3, 1], selection),
+                select(&[0, 1, 3], selection)
+            );
+            assert_eq!(select(&[4], selection), None);
+        }
+    }
+
+    /// The first and the last of the ten rows of the file are deleted.
+    #[rstest::rstest]
+    #[case(RowSelection::Named, vec![4])]
+    #[case(RowSelection::Others, vec![1, 2, 3, 5, 6, 7, 8])]
+    #[tokio::test]
+    async fn a_scan_returns_the_selected_rows(
+        #[case] selection: RowSelection,
+        #[case] expected: Vec<i32>,
+    ) -> TestResult {
+        let table = TestTables::WithDvSmall.table_builder()?.load().await?;
+        let file = table.get_file_uris()?.next().unwrap();
+        let file = Url::from_file_path(file).unwrap();
+        let rows: StoredRows = [(file.clone(), 0), (file, 4)].into_iter().collect();
+        let provider = table
+            .table_provider()
+            .with_stored_rows(Arc::new(rows), selection)
+            .await?;
+        let read = SessionContext::new().read_table(provider)?;
+        assert_eq!(read.clone().count().await?, expected.len());
+        let mut values = Vec::new();
+        for batch in read.collect().await? {
+            values.extend_from_slice(
+                batch
+                    .column(0)
+                    .as_primitive::<arrow::datatypes::Int32Type>()
+                    .values(),
+            );
+        }
+        assert_eq!(values, expected);
+        Ok(())
+    }
+
+    #[test]
     fn one_isolated_partition_reads_all_files_of_a_scan_that_needs_one_stream() {
         let partitions = |work_stealing: bool, needs_one_stream: bool| {
             let mut config = SessionConfig::new().with_target_partitions(4);
@@ -1455,6 +1563,7 @@ mod tests {
             engine,
             None,
             Some(&selection),
+            None,
             None,
         )
         .await?;

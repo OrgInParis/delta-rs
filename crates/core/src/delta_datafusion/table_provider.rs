@@ -253,6 +253,7 @@ pub struct TableProviderBuilder {
     file_skipping_predicates: Option<Vec<Expr>>,
     file_selection: Option<next::FileSelection>,
     runtime_file_filter: Option<next::RuntimeFileFilter>,
+    stored_rows: Option<(Arc<next::StoredRows>, next::RowSelection)>,
 }
 
 impl fmt::Debug for TableProviderBuilder {
@@ -268,6 +269,7 @@ impl fmt::Debug for TableProviderBuilder {
             .field("file_skipping_predicates", &self.file_skipping_predicates)
             .field("file_selection", &self.file_selection)
             .field("runtime_file_filter", &self.runtime_file_filter)
+            .field("stored_rows", &self.stored_rows)
             .finish()
     }
 }
@@ -291,6 +293,7 @@ impl TableProviderBuilder {
             file_skipping_predicates: None,
             file_selection: None,
             runtime_file_filter: None,
+            stored_rows: None,
         }
     }
 
@@ -401,6 +404,16 @@ impl TableProviderBuilder {
         self
     }
 
+    /// Read only the files of `rows`, and of them the rows that `selection` states.
+    pub(crate) fn with_stored_rows(
+        mut self,
+        rows: Arc<next::StoredRows>,
+        selection: next::RowSelection,
+    ) -> Self {
+        self.stored_rows = Some((rows, selection));
+        self
+    }
+
     /// Consume the builder and resolve it into an executable [`next::DeltaScan`].
     pub async fn build(self) -> Result<next::DeltaScan> {
         let TableProviderBuilder {
@@ -414,6 +427,7 @@ impl TableProviderBuilder {
             file_skipping_predicates,
             file_selection,
             runtime_file_filter,
+            stored_rows,
         } = self;
 
         let mut config = session
@@ -482,6 +496,10 @@ impl TableProviderBuilder {
 
         if let Some(filter) = runtime_file_filter {
             provider = provider.with_runtime_file_filter(filter);
+        }
+
+        if let Some((rows, selection)) = stored_rows {
+            provider = provider.with_stored_rows(rows, selection);
         }
 
         Ok(provider)
