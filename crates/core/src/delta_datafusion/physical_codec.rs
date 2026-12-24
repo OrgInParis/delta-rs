@@ -31,7 +31,12 @@ use super::table_provider::next::scan::transport::ScanTransport;
 use super::{DataValidationExec, column_mapping::ColumnMappingExec};
 use crate::operations::{
     delete,
-    merge::{self, barrier::MergeBarrierExec, validation::MergeValidationExec},
+    merge::{
+        self,
+        barrier::MergeBarrierExec,
+        rows::{MergeRowsExec, Rows},
+        validation::MergeValidationExec,
+    },
     update,
     write::{
         self,
@@ -43,7 +48,7 @@ use crate::operations::{
 const MAGIC: &[u8] = b"DELTA-EXEC\0";
 
 /// Changes with every change of the format. Only the same version is decoded.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 #[derive(Serialize, Deserialize)]
 enum Operator {
@@ -71,6 +76,9 @@ enum Operator {
         column: String,
         ordinal: String,
         expression: Vec<u8>,
+    },
+    MergeRows {
+        rows: Vec<Rows>,
     },
     Observer {
         id: String,
@@ -165,6 +173,10 @@ impl DeltaExecutionCodec {
                 column,
                 ordinal,
                 expression: expr(&expression)?,
+            }
+        } else if let Some(node) = plan.downcast_ref::<MergeRowsExec>() {
+            Operator::MergeRows {
+                rows: node.rows().to_vec(),
             }
         } else if let Some(node) = plan.downcast_ref::<MetricObserverExec>() {
             observer_function(node.id())?;
@@ -267,6 +279,7 @@ impl DeltaExecutionCodec {
                     Arc::new(ordinal),
                 ))
             }
+            Operator::MergeRows { rows } => Arc::new(MergeRowsExec::new(input()?, rows)),
             Operator::Observer { id, observation_id } => {
                 let function = observer_function(&id)?;
                 Arc::new(
@@ -481,6 +494,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_rows_of_a_merge_keep_what_becomes_of_them() {
+        let rows = vec![Rows::WithPreimage, Rows::Written, Rows::Dropped];
+
+        let received = received(MergeRowsExec::new(input(&[1]), rows.clone()));
+
+        let received = received.downcast_ref::<MergeRowsExec>().unwrap();
+        assert_eq!(received.rows(), rows);
+    }
+
     #[tokio::test]
     async fn an_observer_counts_in_another_process() {
         for (name, metric) in [
@@ -552,7 +575,7 @@ mod tests {
             (MAGIC, "missing version"),
             (
                 &other_version,
-                "the plan has version 3 of the format, and this process has version 4",
+                "the plan has version 3 of the format, and this process has version 5",
             ),
             (&no_operator, "expected value at line 1 column 2"),
         ] {

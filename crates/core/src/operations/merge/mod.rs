@@ -70,6 +70,7 @@ use serde::Serialize;
 use tracing::*;
 
 use self::barrier::{MergeBarrier, MergeBarrierExec};
+use self::rows::{MergeRows, MergeRowsExec, Rows};
 use self::source_stats::{SourceStats, SourceStatsCollector, SourceStatsExec};
 use self::validation::{
     MergeValidation, MergeValidationExec, build_duplicate_match_validation_plan,
@@ -110,6 +111,7 @@ use delta_kernel::table_features::ColumnMappingMode;
 
 pub(crate) mod barrier;
 mod filter;
+pub(crate) mod rows;
 mod source_stats;
 pub(crate) mod validation;
 
@@ -117,7 +119,8 @@ const SOURCE_COLUMN: &str = "__delta_rs_source";
 const TARGET_COLUMN: &str = "__delta_rs_target";
 
 const OPERATION_COLUMN: &str = "__delta_rs_operation";
-const DELETE_COLUMN: &str = "__delta_rs_delete";
+/// Set in the row that the change data feed gets with the values before an update.
+const PREIMAGE_COLUMN: &str = "__delta_rs_preimage";
 const TARGET_ROW_ORDINAL_IN_FILE_COLUMN: &str = "__delta_rs_target_row_ordinal_in_file";
 pub(crate) const TARGET_INSERT_COLUMN: &str = "__delta_rs_target_insert";
 pub(crate) const TARGET_UPDATE_COLUMN: &str = "__delta_rs_target_update";
@@ -771,6 +774,16 @@ impl ExtensionPlanner for MergeMetricExtensionPlanner {
             ))));
         }
 
+        if let Some(rows) = node.as_any().downcast_ref::<MergeRows>() {
+            let [input] = physical_inputs else {
+                return plan_err!("MergeRowsExec expects exactly one input");
+            };
+            return Ok(Some(Arc::new(MergeRowsExec::new(
+                Arc::clone(input),
+                rows.rows.clone(),
+            ))));
+        }
+
         if let Some(barrier) = node.as_any().downcast_ref::<MergeBarrier>() {
             if physical_inputs.len() != 1 {
                 return plan_err!("MergeBarrierExec expects exactly one input");
@@ -1295,11 +1308,8 @@ async fn execute(
     let projection = join.with_column(OPERATION_COLUMN, case)?;
 
     let mut new_columns = vec![];
-    let mut merge_value_column_names = Vec::new();
-    let mut cdc_target_preimage_column_names = Vec::new();
 
     let mut write_projection = Vec::new();
-    let mut write_projection_with_cdf = Vec::new();
 
     let generated_column_names: HashSet<String> = generated_col_exp
         .iter()
@@ -1423,45 +1433,18 @@ async fn execute(
         )
         .end()?;
 
-        let name = "__delta_rs_c_".to_owned() + delta_field.name();
-        merge_value_column_names.push(name.clone());
-
-        write_projection.push(cast_expr(
-            Expr::Column(Column::from_name(name.clone())).alias(delta_field.name()),
-            cast_type.clone(),
-            safe_cast,
-        ));
-
-        let cdc_target_preimage_name = "__delta_rs_target_c_".to_owned() + delta_field.name();
-        let cdc_target_preimage = null_target_column.clone().unwrap_or_else(|| {
-            cast_expr(
-                Expr::Column(Column::new(qualifier.clone(), delta_field.name())),
-                cast_type.clone(),
-                safe_cast && !field_changed,
-            )
-        });
+        let mut value = cast_expr(case, cast_type.clone(), safe_cast);
         if should_cdc {
-            cdc_target_preimage_column_names.push(cdc_target_preimage_name.clone());
-            new_columns.push((cdc_target_preimage_name.clone(), cdc_target_preimage));
-        }
-
-        write_projection_with_cdf.push(
-            when(
-                col(CDC_COLUMN_NAME).not_eq(lit("update_preimage")),
+            let preimage = null_target_column.unwrap_or_else(|| {
                 cast_expr(
-                    Expr::Column(Column::from_name(name.clone())),
+                    Expr::Column(column),
                     cast_type.clone(),
-                    safe_cast,
-                ),
-            )
-            .otherwise(cast_expr(
-                Expr::Column(Column::from_name(cdc_target_preimage_name)),
-                cast_type,
-                safe_cast,
-            ))?
-            .alias(delta_field.name()),
-        );
-        new_columns.push((name, case));
+                    safe_cast && !field_changed,
+                )
+            });
+            value = when(col(PREIMAGE_COLUMN).is_false(), value).otherwise(preimage)?;
+        }
+        write_projection.push(value.alias(name));
 
         if !recompute_when.is_empty() {
             let recompute_name = "__delta_rs_recompute_".to_owned() + delta_field.name();
@@ -1477,14 +1460,34 @@ async fn execute(
         }
     }
 
-    write_projection_with_cdf.push(col("_change_type"));
+    // The rows that the join returns, under names of their own: both sides can have a column with
+    // the same name.
+    let mut join_columns: Vec<(Column, String)> = Vec::new();
+    for value in &mut write_projection {
+        let renamed = std::mem::take(value).transform_up(|expr| {
+            Ok(match expr {
+                Expr::Column(column)
+                    if column.name != OPERATION_COLUMN && column.name != PREIMAGE_COLUMN =>
+                {
+                    let known = join_columns.iter().position(|(known, _)| *known == column);
+                    let index = known.unwrap_or(join_columns.len());
+                    let name = format!("__delta_rs_c_{index}");
+                    if known.is_none() {
+                        join_columns.push((column, name.clone()));
+                    }
+                    Transformed::yes(Expr::Column(Column::from_name(name)))
+                }
+                expr => Transformed::no(expr),
+            })
+        })?;
+        *value = renamed.data;
+    }
     for (_, recompute_name) in &recompute_columns {
-        let recompute = Expr::Column(Column::from_name(recompute_name));
-        write_projection.push(recompute.clone());
         // The preimage of an update keeps the target's value
-        write_projection_with_cdf.push(
+        let recompute = Expr::Column(Column::from_name(recompute_name));
+        write_projection.push(
             recompute
-                .and(col(CDC_COLUMN_NAME).not_eq(lit("update_preimage")))
+                .and(col(PREIMAGE_COLUMN).is_false())
                 .alias(recompute_name),
         );
     }
@@ -1498,21 +1501,11 @@ async fn execute(
     let mut target_delete_when = Vec::with_capacity(ops.len());
     let mut target_delete_then = Vec::with_capacity(ops.len());
 
-    let mut delete_when = Vec::with_capacity(ops.len());
-    let mut delete_then = Vec::with_capacity(ops.len());
-
     let mut copy_when = Vec::with_capacity(ops.len());
     let mut copy_then = Vec::with_capacity(ops.len());
 
     for (idx, (_operations, r#type, _)) in ops.iter().enumerate() {
         let op = idx as i32;
-
-        // Used to indicate the record should be dropped prior to write
-        delete_when.push(lit(op));
-        delete_then.push(lit(matches!(
-            r#type,
-            OperationType::Delete | OperationType::SourceDelete
-        )));
 
         // Use the null count on these arrays to determine how many records satisfy the predicate
         insert_when.push(lit(op));
@@ -1563,10 +1556,6 @@ async fn execute(
     }
 
     new_columns.push((
-        DELETE_COLUMN.to_owned(),
-        build_case(delete_when, delete_then)?,
-    ));
-    new_columns.push((
         TARGET_INSERT_COLUMN.to_owned(),
         build_case(insert_when, insert_then)?,
     ));
@@ -1605,7 +1594,6 @@ async fn execute(
             col(SOURCE_COLUMN),
             col(TARGET_COLUMN),
             col(OPERATION_COLUMN),
-            col(DELETE_COLUMN),
             col(TARGET_INSERT_COLUMN),
             col(TARGET_UPDATE_COLUMN),
             col(TARGET_DELETE_COLUMN),
@@ -1616,14 +1604,9 @@ async fn execute(
         }
 
         fields.extend(
-            merge_value_column_names
-                .iter()
-                .map(|name| Expr::Column(Column::from_name(name.clone()))),
-        );
-        fields.extend(
-            cdc_target_preimage_column_names
-                .iter()
-                .map(|name| Expr::Column(Column::from_name(name.clone()))),
+            join_columns
+                .into_iter()
+                .map(|(column, name)| Expr::Column(column).alias(name)),
         );
         fields.extend(
             recompute_columns
@@ -1654,23 +1637,39 @@ async fn execute(
         }),
     });
 
-    let operation_count = DataFrame::new(state.clone(), operation_count);
+    // The match is exhaustive, so a new operation type can't be added without a decision here.
+    let rows = ops.iter().map(|(_, r#type, _)| match r#type {
+        // Source rows that no clause accepts stop here, so the write doesn't check their null
+        // values against the table's NOT NULL columns.
+        OperationType::SourceDelete => Rows::Dropped,
+        OperationType::Delete if !should_cdc => Rows::Dropped,
+        OperationType::Update if should_cdc => Rows::WithPreimage,
+        OperationType::Delete
+        | OperationType::Update
+        | OperationType::Insert
+        | OperationType::Copy => Rows::Written,
+    });
+    let written = LogicalPlan::Extension(Extension {
+        node: Arc::new(MergeRows {
+            rows: rows.collect(),
+            input: DataFrame::new(state.clone(), operation_count)
+                .with_column(PREIMAGE_COLUMN, lit(false))?
+                .into_unoptimized_plan(),
+        }),
+    });
 
-    let mut projected = if should_cdc {
-        // The change type of each row follows from its operation. The match is exhaustive, so a
-        // new operation type can't be added without a change type.
+    if should_cdc {
         let mut change_type_when = Vec::with_capacity(ops.len());
         let mut change_type_then = Vec::with_capacity(ops.len());
-        for (idx, (_operations, r#type, _)) in ops.iter().enumerate() {
-            let change_type = match r#type {
-                OperationType::Update => "update",
+        for (idx, (_, r#type, _)) in ops.iter().enumerate() {
+            change_type_when.push(lit(idx as i32));
+            change_type_then.push(lit(match r#type {
+                OperationType::Update => "update_postimage",
                 OperationType::Delete => "delete",
                 OperationType::SourceDelete => "source_delete",
                 OperationType::Insert => "insert",
                 OperationType::Copy => "copy",
-            };
-            change_type_when.push(lit(idx as i32));
-            change_type_then.push(lit(change_type));
+            }));
         }
         let change_type = CaseBuilder::new(
             Some(Box::new(col(OPERATION_COLUMN))),
@@ -1679,49 +1678,13 @@ async fn execute(
             None,
         )
         .end()?;
-
-        operation_count
-            .clone()
-            .with_column(CDC_COLUMN_NAME, change_type)?
-            // Drop source rows that no clause accepts here, as the plan without the change data
-            // feed does, so the write doesn't check their null values against the table's
-            // NOT NULL columns.
-            .filter(col(CDC_COLUMN_NAME).not_eq(lit("source_delete")))?
-            .drop_columns(&[file_column.as_str()])? // Avoid unnest schema errors.
-            .with_column(
-                "__delta_rs_update_expanded",
-                when(
-                    col(CDC_COLUMN_NAME).eq(lit("update")), // `new_list` takes the *element* type, not the list type. DataFusion 54
-                    // ignored this argument for non-empty values; 55 casts the values to it
-                    // (apache/datafusion `ScalarValue::new_list`), so passing a list type here
-                    // yields List(List(Utf8)) and unnest leaves a list behind.
-                    lit(ScalarValue::List(ScalarValue::new_list(
-                        &[
-                            ScalarValue::Utf8(Some("update_preimage".into())),
-                            ScalarValue::Utf8(Some("update_postimage".into())),
-                        ],
-                        &DataType::Utf8,
-                        false,
-                    ))),
-                )
-                .end()?,
-            )?
-            .unnest_columns(&["__delta_rs_update_expanded"])?
-            .with_column(
-                CDC_COLUMN_NAME,
-                when(
-                    col(CDC_COLUMN_NAME).eq(lit("update")),
-                    col("__delta_rs_update_expanded"),
-                )
-                .otherwise(col(CDC_COLUMN_NAME))?,
-            )?
-            .drop_columns(&["__delta_rs_update_expanded"])?
-            .select(write_projection_with_cdf)?
-    } else {
-        operation_count
-            .filter(col(DELETE_COLUMN).is_false())?
-            .select(write_projection)?
-    };
+        write_projection.push(
+            when(col(PREIMAGE_COLUMN).is_true(), lit("update_preimage"))
+                .otherwise(change_type)?
+                .alias(CDC_COLUMN_NAME),
+        );
+    }
+    let mut projected = DataFrame::new(state.clone(), written).select(write_projection)?;
 
     if let Some(generated_col_expressions) = &generated_col_exp {
         for (name, recompute_name) in &recompute_columns {
@@ -2228,11 +2191,11 @@ mod tests {
     use super::barrier::{MergeBarrier, MergeBarrierExec};
     use super::validation::{MergeValidation, MergeValidationExec};
     use super::{
-        DELETE_COLUMN, MatchParticipationClass, MergeMetrics, OPERATION_COLUMN, OperationType,
-        SOURCE_COLUMN, TARGET_COLUMN, TARGET_COPY_COLUMN, TARGET_DELETE_COLUMN,
-        TARGET_INSERT_COLUMN, TARGET_MATCH_CARDINALITY_CLASS_COLUMN,
-        TARGET_ROW_ORDINAL_IN_FILE_COLUMN, TARGET_UPDATE_COLUMN,
-        build_duplicate_match_validation_plan, build_merge_barrier_validation_plan,
+        MatchParticipationClass, MergeMetrics, OPERATION_COLUMN, OperationType, SOURCE_COLUMN,
+        TARGET_COLUMN, TARGET_COPY_COLUMN, TARGET_DELETE_COLUMN, TARGET_INSERT_COLUMN,
+        TARGET_MATCH_CARDINALITY_CLASS_COLUMN, TARGET_ROW_ORDINAL_IN_FILE_COLUMN,
+        TARGET_UPDATE_COLUMN, build_duplicate_match_validation_plan,
+        build_merge_barrier_validation_plan,
     };
 
     const APPLICATION_NODE_NAME: &str = "ApplicationMergeSource";
@@ -3588,7 +3551,6 @@ mod tests {
                 lit(ScalarValue::Int32(None)).alias(OPERATION_COLUMN),
                 lit(ScalarValue::Utf8(None)).alias(PATH_COLUMN),
                 lit(ScalarValue::UInt64(None)).alias(TARGET_ROW_ORDINAL_IN_FILE_COLUMN),
-                lit(ScalarValue::Boolean(Some(false))).alias(DELETE_COLUMN),
                 lit(ScalarValue::Boolean(Some(false))).alias(TARGET_INSERT_COLUMN),
                 lit(ScalarValue::Boolean(Some(false))).alias(TARGET_UPDATE_COLUMN),
                 lit(ScalarValue::Boolean(Some(false))).alias(TARGET_DELETE_COLUMN),

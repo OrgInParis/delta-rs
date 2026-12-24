@@ -340,6 +340,10 @@ impl Stream for MergeBarrierStream {
                                         (!indices.is_empty()).then_some((partition, indices))
                                     })
                                     .map(move |(partition, indices)| {
+                                        // Most batches hold the rows of one file only
+                                        if indices.len() == batch.num_rows() {
+                                            return Ok((partition, batch.clone()));
+                                        }
                                         // Produce batches based on indices
                                         let columns = batch
                                             .columns()
@@ -516,6 +520,7 @@ mod tests {
     use datafusion::physical_plan::ExecutionPlan;
     #[allow(deprecated)]
     use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
+    use datafusion::physical_plan::collect;
     use futures::StreamExt;
     use std::sync::Arc;
 
@@ -690,6 +695,37 @@ mod tests {
             "+----+-----------------+--------------------------+--------------------------+--------------------------+",
         ];
         assert_batches_sorted_eq!(&expected, &actual);
+    }
+
+    #[tokio::test]
+    async fn the_rows_of_one_file_pass_without_a_copy() {
+        let batch = |keys: [u16; 2]| {
+            let paths = StringArray::from(vec!["file0", "file1"]);
+            let paths = DictionaryArray::new(UInt16Array::from(keys.to_vec()), Arc::new(paths));
+            let unset = Arc::new(arrow::array::BooleanArray::from(vec![Some(false); 2]));
+            let updated = Arc::new(arrow::array::BooleanArray::from(vec![None; 2]));
+            let ids = Arc::new(StringArray::from(vec!["0", "1"]));
+            RecordBatch::try_new(
+                get_schema(),
+                vec![ids, Arc::new(paths), unset.clone(), updated, unset],
+            )
+            .unwrap()
+        };
+        let ids = |batch: &RecordBatch| {
+            let ids = batch.column(0).as_any().downcast_ref::<StringArray>();
+            let ids = ids.unwrap();
+            (batch.num_rows(), ids.value_data().as_ptr())
+        };
+        for (keys, copied) in [([1, 1], false), ([0, 1], true)] {
+            let input = batch(keys);
+            let exec = MemorySourceConfig::try_new_exec(&[vec![input.clone()]], get_schema(), None);
+            let path = Arc::new(Column::new("__delta_rs_path", 1));
+            let merge =
+                MergeBarrierExec::new(exec.unwrap(), Arc::new("__delta_rs_path".into()), path);
+            let passed = collect(Arc::new(merge), Arc::default()).await.unwrap();
+            let same = passed.iter().map(ids).collect::<Vec<_>>() == [ids(&input)];
+            assert_eq!(same, !copied, "{keys:?}");
+        }
     }
 
     async fn execute(input: Vec<RecordBatch>) -> (Vec<RecordBatch>, BarrierSurvivorSet) {
