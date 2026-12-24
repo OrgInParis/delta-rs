@@ -7,9 +7,10 @@ mod tests {
     use crate::{
         DeltaResult, DeltaTable, DeltaTableBuilder, DeltaTableError, checkpoints, ensure_table_uri,
         kernel::{
-            Action, DataType, DomainMetadata, Protocol, TableFeatures, Transaction, Version,
+            Action, Add, DataType, DomainMetadata, Protocol, TableFeatures, Transaction, Version,
             transaction::{
-                CommitBuilder, CommitOrder, CommitProperties, Succession, TransactionError,
+                CommitBuilder, CommitConflictError, CommitOrder, CommitProperties, Succession,
+                TransactionError,
             },
         },
         protocol::{DeltaOperation, SaveMode},
@@ -445,6 +446,52 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_append_that_read_no_file_does_not_conflict_with_a_removal() {
+        let table = partitioned().await;
+        let (_made, first) = tokio::sync::watch::channel(Some(1));
+        increment(&table, "2021-02-01", &first).await.unwrap();
+        // Each append was planned on version 1, before the update replaced its files.
+        let append = |properties: CommitProperties| {
+            table
+                .clone()
+                .write(vec![get_record_batch(None, false)])
+                .with_save_mode(SaveMode::Append)
+                .with_commit_properties(properties)
+        };
+        let read: Vec<Add> = table
+            .snapshot()
+            .unwrap()
+            .log_data()
+            .iter()
+            .map(|file| file.add_action())
+            .collect();
+        assert!(!read.is_empty());
+
+        let unknown = CommitProperties::default();
+        let known = CommitProperties::default().with_read_files(read);
+        for properties in [unknown, known] {
+            let error = append(properties).await.unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    DeltaTableError::Transaction {
+                        source: TransactionError::CommitConflict(
+                            CommitConflictError::ConcurrentDeleteRead
+                        )
+                    }
+                ),
+                "{error:?}"
+            );
+        }
+
+        let none = CommitProperties::default().with_read_files(Vec::new());
+        let appended = append(none).await.unwrap();
+        assert_eq!(appended.version(), Some(3));
+        let table_rows = values(&table).await.len();
+        assert_eq!(values(&appended).await.len(), 2 * table_rows);
     }
 
     #[tokio::test]

@@ -698,6 +698,7 @@ pub struct CommitProperties {
     create_checkpoint: bool,
     cleanup_expired_logs: Option<bool>,
     order: Option<Arc<dyn CommitOrder>>,
+    read_files: Option<Arc<[Add]>>,
 }
 
 impl Default for CommitProperties {
@@ -710,6 +711,7 @@ impl Default for CommitProperties {
             create_checkpoint: true,
             cleanup_expired_logs: None,
             order: None,
+            read_files: None,
         }
     }
 }
@@ -774,6 +776,15 @@ impl CommitProperties {
         self.order = Some(order);
         self
     }
+
+    /// Files read by the operation, see [`CommitBuilder::with_read_files`].
+    ///
+    /// An append that depends on no file of the table is given an empty list. Without one, it
+    /// conflicts with each concurrent commit that removes a file.
+    pub fn with_read_files(mut self, read_files: impl Into<Arc<[Add]>>) -> Self {
+        self.read_files = Some(read_files.into());
+        self
+    }
 }
 
 impl From<CommitProperties> for CommitBuilder {
@@ -788,6 +799,7 @@ impl From<CommitProperties> for CommitBuilder {
             app_transaction: value.app_transaction,
             domain_metadata: value.domain_metadata,
             order: value.order,
+            read_files: value.read_files,
             ..Default::default()
         }
     }
