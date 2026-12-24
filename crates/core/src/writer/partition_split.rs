@@ -74,6 +74,10 @@ pub(crate) fn divide_by_partition_values(
             .zip(partition_key_iter)
             .collect();
 
+        // The indices ascend, so rows that lie together need no copy. Often a batch holds the
+        // rows of one partition only.
+        let (first, count) = (indices.value(0) as usize, indices.len());
+        let together = indices.value(count - 1) as usize - first + 1 == count;
         let batch_data = arrow_schema
             .fields()
             .iter()
@@ -81,7 +85,11 @@ pub(crate) fn divide_by_partition_values(
                 let col_idx = schema.index_of(f.name()).map_err(|e| {
                     DeltaTableError::generic(format!("output column missing from batch: {e}"))
                 })?;
-                take(values.column(col_idx).as_ref(), &indices, None).map_err(|e| {
+                let column = values.column(col_idx);
+                if together {
+                    return Ok(column.slice(first, count));
+                }
+                take(column.as_ref(), &indices, None).map_err(|e| {
                     DeltaTableError::generic(format!("failed to take data column: {e}"))
                 })
             })
@@ -345,6 +353,35 @@ mod tests {
         let schema = out[0].record_batch.schema();
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
         assert_eq!(names, vec!["value"]);
+    }
+
+    #[test]
+    fn rows_that_lie_together_are_not_copied() {
+        let batch = build_batch(
+            &["EU", "US", "US", "EU", "APAC"],
+            &[2024; 5],
+            &[1, 2, 3, 4, 5],
+        );
+        let out =
+            divide_by_partition_values(output_schema(), &["region".to_owned()], &batch).unwrap();
+        let value = |batch: &RecordBatch, column: usize| {
+            let values = batch.column(column).as_any().downcast_ref::<Int32Array>();
+            values.unwrap().values().clone()
+        };
+        let stored = value(&batch, 2);
+        let place = |partition: &PartitionResult| {
+            let values = value(&partition.record_batch, 0);
+            let place = (0..stored.len()).find(|row| stored[*row..].as_ptr() == values.as_ptr());
+            (values.to_vec(), place)
+        };
+        assert_eq!(
+            out.iter().map(place).collect::<Vec<_>>(),
+            [
+                (vec![5], Some(4)),
+                (vec![1, 4], None),
+                (vec![2, 3], Some(1)),
+            ]
+        );
     }
 
     #[test]
