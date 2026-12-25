@@ -304,6 +304,8 @@ pub struct OptimizeBuilder<'a> {
     max_deleted_rows_ratio: f64,
     /// Upper bound on the input bytes Z-ordered together in one bin
     z_order_max_input_bytes_per_bin: Option<NonZeroU64>,
+    /// Upper bound on the input bytes that one compaction rewrites
+    max_rewrite_bytes: Option<NonZeroU64>,
     /// Whether the catalog of a catalog-managed table permits this client to rewrite its files
     has_catalog_permission: bool,
 }
@@ -327,6 +329,7 @@ impl<'a> OptimizeBuilder<'a> {
             session_fallback_policy: SessionFallbackPolicy::default(),
             max_deleted_rows_ratio: DEFAULT_MAX_DELETED_ROWS_RATIO,
             z_order_max_input_bytes_per_bin: None,
+            max_rewrite_bytes: None,
             has_catalog_permission: false,
         }
     }
@@ -420,6 +423,17 @@ impl<'a> OptimizeBuilder<'a> {
         self
     }
 
+    /// Rewrite at most `limit` bytes of data files, by their sizes in the Delta log.
+    ///
+    /// Compaction then takes the bins with the most files first, and leaves the others to a later
+    /// run. A bin is never larger than the target size unless it is a single file with many deleted
+    /// rows, so a limit of at least the target size always leaves work that fits. Z-ordering
+    /// ignores this setting.
+    pub fn with_max_rewrite_bytes(mut self, limit: NonZeroU64) -> Self {
+        self.max_rewrite_bytes = Some(limit);
+        self
+    }
+
     /// Min commit interval
     pub fn with_min_commit_interval(mut self, min_commit_interval: Duration) -> Self {
         self.min_commit_interval = Some(min_commit_interval);
@@ -505,6 +519,7 @@ impl<'a> std::future::IntoFuture for OptimizeBuilder<'a> {
                 this.target_size.to_owned(),
                 this.max_deleted_rows_ratio,
                 this.z_order_max_input_bytes_per_bin,
+                this.max_rewrite_bytes,
                 writer_properties,
                 session,
             )
@@ -1128,6 +1143,7 @@ pub async fn create_merge_plan(
         target_size,
         DEFAULT_MAX_DELETED_ROWS_RATIO,
         None,
+        None,
         writer_properties,
         session,
     )
@@ -1144,6 +1160,7 @@ async fn create_merge_plan_with_deleted_rows_ratio(
     target_size: Option<NonZeroU64>,
     max_deleted_rows_ratio: f64,
     z_order_max_input_bytes_per_bin: Option<NonZeroU64>,
+    max_rewrite_bytes: Option<NonZeroU64>,
     writer_properties: DeltaWriterProperties,
     session: SessionState,
 ) -> Result<MergePlan, DeltaTableError> {
@@ -1164,6 +1181,7 @@ async fn create_merge_plan_with_deleted_rows_ratio(
                 filters,
                 target_size,
                 max_deleted_rows_ratio,
+                max_rewrite_bytes,
             )
             .await?
         }
@@ -1342,6 +1360,39 @@ fn plan_compaction_bins_in_stable_order(
     (bins, planner_stats)
 }
 
+/// Keep the bins that `limit` bytes cover together, those with the most files first. Returns the
+/// number of files in the other bins.
+fn keep_bins_within(
+    mut limit: u64,
+    operations: &mut HashMap<String, (IndexMap<String, Scalar>, Vec<MergeBin>)>,
+) -> usize {
+    let mut bins: Vec<_> = operations
+        .iter_mut()
+        .flat_map(|(partition, (_, bins))| {
+            std::mem::take(bins)
+                .into_iter()
+                .map(|bin| (partition.clone(), bin))
+        })
+        .collect();
+    // The names of the partitions decide between equal bins, so a plan does not depend on the
+    // order of a hash map.
+    bins.sort_by(|(left, a), (right, b)| b.len().cmp(&a.len()).then_with(|| left.cmp(right)));
+
+    let mut skipped_files = 0;
+    for (partition, bin) in bins {
+        match limit.checked_sub(bin.total_file_size()) {
+            Some(rest) => {
+                limit = rest;
+                if let Some((_, bins)) = operations.get_mut(&partition) {
+                    bins.push(bin);
+                }
+            }
+            None => skipped_files += bin.len(),
+        }
+    }
+    skipped_files
+}
+
 /// Returns `true` when the file's deletion vector marks more than `max_ratio` of its rows deleted,
 /// or when the file has a deletion vector but no row count in its stats.
 fn exceeds_deleted_rows_ratio(file: &LogicalFileView, max_ratio: f64) -> bool {
@@ -1367,6 +1418,7 @@ async fn build_compaction_plan(
     filters: &[FilterLiteral<'_>],
     target_size: NonZeroU64,
     max_deleted_rows_ratio: f64,
+    max_rewrite_bytes: Option<NonZeroU64>,
 ) -> Result<(OptimizeOperations, Metrics, PlannerStats), DeltaTableError> {
     type PartitionFileEntry = (IndexMap<String, Scalar>, usize, Vec<OrderedFileCandidate>);
 
@@ -1448,6 +1500,9 @@ async fn build_compaction_plan(
         planner_stats.max_bin_span_files = planner_stats
             .max_bin_span_files
             .max(bins.iter().map(MergeBin::len).max().unwrap_or(0));
+    }
+    if let Some(limit) = max_rewrite_bytes {
+        metrics.total_files_skipped += keep_bins_within(limit.get(), &mut operations);
     }
     operations.retain(|_, (_, files)| !files.is_empty());
 
@@ -1703,6 +1758,45 @@ mod compact_planner_tests {
         assert_eq!(stats.max_bin_span_files, 3);
     }
 
+    #[test]
+    fn a_limit_keeps_the_bins_with_the_most_files() {
+        let operations = || {
+            let bins = |sizes: &[&[u64]]| {
+                let bins = sizes.iter().map(|sizes| zorder_input(sizes));
+                (IndexMap::new(), bins.collect::<Vec<_>>())
+            };
+            HashMap::from([
+                ("p=a".to_string(), bins(&[&[4, 4], &[1, 1, 1]])),
+                ("p=b".to_string(), bins(&[&[2, 2, 2, 2], &[5, 5]])),
+                ("p=c".to_string(), bins(&[&[9]])),
+            ])
+        };
+        let kept = |limit| {
+            let mut operations = operations();
+            let skipped = keep_bins_within(limit, &mut operations);
+            let mut sizes: Vec<_> = operations
+                .iter()
+                .flat_map(|(_, (_, bins))| bins.iter().map(MergeBin::total_file_size))
+                .collect();
+            sizes.sort();
+            (sizes, skipped)
+        };
+        for (limit, sizes, skipped) in [
+            (0, vec![], 12),
+            // The largest bins do not fit, a smaller one does.
+            (7, vec![3], 9),
+            (8, vec![8], 8),
+            (11, vec![3, 8], 5),
+            // Of two bins with two files each, the one of the first partition.
+            (21, vec![3, 8, 8], 3),
+            (28, vec![3, 8, 8, 9], 2),
+            (29, vec![3, 8, 8, 10], 1),
+            (38, vec![3, 8, 8, 9, 10], 0),
+        ] {
+            assert_eq!(kept(limit), (sizes, skipped), "{limit}");
+        }
+    }
+
     fn zorder_input(sizes: &[u64]) -> MergeBin {
         let mut bin = MergeBin::new();
         for (ordinal, size) in sizes.iter().enumerate() {
@@ -1744,6 +1838,46 @@ mod compact_planner_tests {
         let err = crate::protocol::DeltaOperation::try_from(input).unwrap_err();
         assert!(err.to_string().contains("optimize target_size"));
         assert!(err.to_string().contains("i64::MAX"));
+    }
+
+    #[tokio::test]
+    async fn a_run_rewrites_what_its_limit_covers() -> DeltaResult<()> {
+        let rows = |n: i64| {
+            RecordBatch::try_from_iter([(
+                "n",
+                Arc::new(arrow::array::Int64Array::from(vec![n])) as arrow::array::ArrayRef,
+            )])
+            .unwrap()
+        };
+        let mut table = DeltaTable::new_in_memory();
+        for n in 0..6 {
+            table = table.write(vec![rows(n)]).await?;
+        }
+        let sizes: Vec<_> = table
+            .snapshot()?
+            .log_data()
+            .iter()
+            .map(|file| file.size() as u64)
+            .collect();
+        let of_files = |files| NonZeroU64::new(files * sizes.iter().max().unwrap()).unwrap();
+
+        // Three bins of two files.
+        for (limit, removed, added, skipped) in [(1, 0, 0, 6), (5, 4, 2, 2)] {
+            let (after, metrics) = table
+                .clone()
+                .optimize()
+                .with_target_size(of_files(2))
+                .with_max_rewrite_bytes(of_files(limit))
+                .await?;
+            assert_eq!(metrics.num_files_removed, removed);
+            assert_eq!(metrics.num_files_added, added);
+            assert_eq!(metrics.total_files_skipped, skipped);
+            assert_eq!(after.snapshot()?.log_data().num_files(), 6 - added as usize);
+            let (_, stream) = after.scan_table().await?;
+            let batches: Vec<RecordBatch> = stream.try_collect().await?;
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 6);
+        }
+        Ok(())
     }
 
     #[tokio::test]
