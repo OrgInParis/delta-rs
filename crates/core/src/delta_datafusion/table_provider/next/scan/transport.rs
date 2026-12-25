@@ -6,7 +6,7 @@
 //! therefore encodes its child itself, in the form of [`portable_input`], and
 //! [`ScanTransport::restore`] sets these parts again.
 use std::{
-    collections::{HashMap as WireMap, VecDeque},
+    collections::{HashMap as WireMap, HashSet, VecDeque},
     sync::Arc,
 };
 
@@ -168,25 +168,66 @@ impl From<FilePositions> for DeletionVectorEntry {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct FileState {
     plan: ScanPlan,
-    transforms: WireMap<String, ExpressionRef>,
+    /// Each transform with the IDs of its files.
+    transforms: Vec<(ExpressionRef, Vec<String>)>,
     public_file_ids: WireMap<String, String>,
 }
 
 impl FileState {
+    /// The state of the files with the IDs `read`, or of all files.
     fn capture(
         plan: &KernelScanPlan,
         transforms: &HashMap<String, ExpressionRef>,
         ids: &PublicFileIdMap,
+        read: Option<&HashSet<&str>>,
     ) -> Result<Self> {
         Ok(Self {
             plan: ScanPlan::capture(plan)?,
-            transforms: transforms
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
+            transforms: by_transform(of_files(transforms, read))?,
+            public_file_ids: of_files(ids, read)
+                .into_iter()
+                .map(|(id, public)| (id.clone(), public.clone()))
                 .collect(),
-            public_file_ids: ids.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         })
     }
+
+    /// The transform of each file.
+    fn transforms(transforms: Vec<(ExpressionRef, Vec<String>)>) -> HashMap<String, ExpressionRef> {
+        transforms
+            .into_iter()
+            .flat_map(|(transform, files)| files.into_iter().map(move |id| (id, transform.clone())))
+            .collect()
+    }
+}
+
+/// The entries of `files` for the files with the IDs `read`, or all entries.
+fn of_files<'a, T>(
+    files: &'a HashMap<String, T>,
+    read: Option<&HashSet<&str>>,
+) -> Vec<(&'a String, &'a T)> {
+    match read {
+        Some(read) => read
+            .iter()
+            .filter_map(|id| files.get_key_value(*id))
+            .collect(),
+        None => files.iter().collect(),
+    }
+}
+
+/// Each transform once. The files of a partition have equal ones, and a transform takes more space
+/// than everything else that a plan holds of a file.
+fn by_transform(
+    files: Vec<(&String, &ExpressionRef)>,
+) -> Result<Vec<(ExpressionRef, Vec<String>)>> {
+    let mut transforms: WireMap<String, (ExpressionRef, Vec<String>)> = WireMap::new();
+    for (id, transform) in files {
+        let text = serde_json::to_string(transform).map_err(invalid)?;
+        let (_, files) = transforms
+            .entry(text)
+            .or_insert_with(|| (transform.clone(), Vec::new()));
+        files.push(id.clone());
+    }
+    Ok(transforms.into_values().collect())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -217,9 +258,17 @@ impl ScanTransport {
         }
     }
 
+    /// The scan with the state of the files that its input reads. A task of an engine that splits
+    /// plans reads only a part of the files.
     pub(crate) fn of_data(scan: &DeltaScanExec) -> Result<Self> {
         Ok(Self::Data {
-            files: FileState::capture(&scan.scan_plan, &scan.transforms, &scan.public_file_ids)?,
+            files: FileState::capture(
+                &scan.scan_plan,
+                &scan.transforms,
+                &scan.public_file_ids,
+                scan.input_file_ids().as_ref(),
+            )?,
+            // One task reads all files of a scan with positions.
             positions: scan.dv_state.entries().map(|entries| {
                 entries
                     .iter()
@@ -236,7 +285,12 @@ impl ScanTransport {
 
     fn of_metadata(scan: &DeltaScanMetaExec) -> Result<Self> {
         Ok(Self::Metadata {
-            files: FileState::capture(&scan.scan_plan, &scan.transforms, &scan.public_file_ids)?,
+            files: FileState::capture(
+                &scan.scan_plan,
+                &scan.transforms,
+                &scan.public_file_ids,
+                None,
+            )?,
             selection_vectors: scan
                 .selection_vectors
                 .iter()
@@ -283,7 +337,7 @@ impl ScanTransport {
                 let scan = DeltaScanExec::new(
                     files.plan.restore(ctx)?,
                     input,
-                    Arc::new(files.transforms.into_iter().collect()),
+                    Arc::new(FileState::transforms(files.transforms)),
                     dv_state,
                     Arc::new(files.public_file_ids.into_iter().collect()),
                     statistics,
@@ -309,7 +363,7 @@ impl ScanTransport {
                 DeltaScanMetaExec::new(
                     files.plan.restore(ctx)?,
                     input,
-                    Arc::new(files.transforms.into_iter().collect()),
+                    Arc::new(FileState::transforms(files.transforms)),
                     Arc::new(selection_vectors),
                     Arc::new(files.public_file_ids.into_iter().collect()),
                     file_id_field,
@@ -414,9 +468,12 @@ mod tests {
     use datafusion::common::{ScalarValue, assert_batches_eq, assert_batches_sorted_eq};
     use datafusion::physical_plan::{
         ChildrenPropertiesMode, ReplaceChildrenOptions, collect, displayable, empty::EmptyExec,
+        placeholder_row::PlaceholderRowExec, union::UnionExec,
     };
     use datafusion::prelude::{SessionContext, col, lit};
-    use datafusion_datasource::{FileRange, PartitionedFile, file_groups::FileGroup};
+    use datafusion_datasource::{
+        FileRange, PartitionedFile, file_groups::FileGroup, memory::MemorySourceConfig,
+    };
     use rstest::rstest;
     use tempfile::TempDir;
     use url::Url;
@@ -620,6 +677,122 @@ mod tests {
         }
         // An optimizer rule can build the scan again with the child that it has.
         assert!(with_child(scan, child).is_ok());
+    }
+
+    /// `scan` over the files of its input that `kept` accepts, by their place.
+    fn part_of(scan: &DeltaScanExec, kept: impl Fn(usize) -> bool) -> Arc<dyn ExecutionPlan> {
+        rebuild_parquet_scans(Arc::clone(scan.children()[0]), |config, _| {
+            let files = config.file_groups.iter().flat_map(|group| group.iter());
+            let files = files.enumerate().filter(|(place, _)| kept(*place));
+            let files = files.map(|(_, file)| file.clone()).collect();
+            FileScanConfigBuilder::from(config.clone())
+                .with_file_groups(vec![FileGroup::new(files)])
+        })
+        .unwrap()
+    }
+
+    /// The scan file IDs that travel with `scan`, which has a file column, sorted.
+    fn carried(scan: &DeltaScanExec) -> Vec<String> {
+        let Some(ScanTransport::Data { files, .. }) = ScanTransport::capture(scan).unwrap() else {
+            panic!("a data scan");
+        };
+        let sorted = |mut ids: Vec<String>| {
+            ids.sort();
+            ids
+        };
+        let transforms = files.transforms.into_iter().flat_map(|(_, files)| files);
+        let transforms = sorted(transforms.collect());
+        assert_eq!(
+            transforms,
+            sorted(files.public_file_ids.into_keys().collect())
+        );
+        transforms
+    }
+
+    fn with_input(scan: &DeltaScanExec, input: Arc<dyn ExecutionPlan>) -> DeltaScanExec {
+        let scan = with_child(scan.clone(), input).unwrap();
+        scan.downcast_ref::<DeltaScanExec>().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_task_carries_the_state_of_the_files_that_it_reads() {
+        let (_directory, table) = numbers().await;
+        let provider = table.table_provider().with_file_column("file");
+        let plan = plan(provider, "SELECT n, letter, file FROM t").await;
+        let scan = scans::<DeltaScanExec>(&plan).remove(0);
+        let all = carried(&scan);
+        assert_eq!(all.len(), 4);
+
+        let mut rows = Vec::new();
+        for place in 0..4 {
+            let task = with_input(&scan, part_of(&scan, |file| file == place));
+            assert_eq!(carried(&task), all[place..=place]);
+            let task: Arc<dyn ExecutionPlan> = Arc::new(task);
+            let read = run(received(&task)).await;
+            assert_eq!(read, run(task).await);
+            rows.extend(read);
+        }
+        let schema = rows[0].schema();
+        let rows = arrow::compute::concat_batches(&schema, &rows).unwrap();
+        let expected = arrow::compute::concat_batches(&schema, &run(plan).await).unwrap();
+        let sorted = |rows: &RecordBatch| {
+            let order = arrow::compute::sort_to_indices(rows.column(0), None, None).unwrap();
+            arrow::compute::take_record_batch(rows, &order).unwrap()
+        };
+        assert_eq!(rows.num_rows(), 8);
+        assert_eq!(sorted(&rows), sorted(&expected));
+    }
+
+    #[tokio::test]
+    async fn the_files_of_a_partition_share_their_transform() {
+        let (_directory, table) = numbers().await;
+        for (sql, expected) in [
+            ("SELECT n, letter FROM t", vec![2, 2]),
+            ("SELECT n, letter FROM t WHERE letter = 'b'", vec![2]),
+        ] {
+            let plan = plan(table.table_provider(), sql).await;
+            let scan = scans::<DeltaScanExec>(&plan).remove(0);
+            let Some(ScanTransport::Data { files, .. }) = ScanTransport::capture(&scan).unwrap()
+            else {
+                panic!("a data scan");
+            };
+            let shared: Vec<_> = files.transforms.iter().map(|(_, ids)| ids.len()).collect();
+            assert_eq!(shared, expected, "{sql}");
+            assert_eq!(FileState::transforms(files.transforms), *scan.transforms);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scan_with_another_input_than_files_carries_all_files() {
+        let (_directory, table) = numbers().await;
+        let provider = table.table_provider().with_file_column("file");
+        let plan = plan(provider, "SELECT n, letter, file FROM t").await;
+        let scan = scans::<DeltaScanExec>(&plan).remove(0);
+        let all = carried(&scan);
+        let schema = scan.children()[0].schema();
+        let union = |inputs| UnionExec::try_new(inputs).unwrap();
+        let first = || part_of(&scan, |file| file == 0);
+        let last = || part_of(&scan, |file| file == 3);
+
+        let files = with_input(&scan, union(vec![first(), last()]));
+        assert_eq!(carried(&files), [all[0].clone(), all[3].clone()]);
+        let nothing: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let files = with_input(&scan, union(vec![last(), Arc::clone(&nothing)]));
+        assert_eq!(carried(&files), all[3..]);
+        assert!(carried(&with_input(&scan, nothing)).is_empty());
+
+        let memory = MemorySourceConfig::try_new_exec(&[vec![]], Arc::clone(&schema), None);
+        let files = with_input(&scan, union(vec![first(), memory.unwrap()]));
+        assert_eq!(carried(&files), all);
+        let files = with_input(&scan, Arc::new(PlaceholderRowExec::new(schema)));
+        assert_eq!(carried(&files), all);
+        let unnamed = rebuild_parquet_scans(first(), |config, _| {
+            let mut files = config.file_groups[0].files().to_vec();
+            files[0].partition_values[0] = ScalarValue::Utf8(None);
+            FileScanConfigBuilder::from(config.clone())
+                .with_file_groups(vec![FileGroup::new(files)])
+        });
+        assert_eq!(carried(&with_input(&scan, unnamed.unwrap())), all);
     }
 
     #[rstest]

@@ -138,6 +138,30 @@ pub(super) struct DeletionVectorEntry {
     pub row_count: Option<u64>,
 }
 
+/// Adds the scan file ID of each file that `input` reads to `ids`, and tells whether `input` reads
+/// nothing else.
+fn collect_file_ids<'a>(input: &'a Arc<dyn ExecutionPlan>, ids: &mut HashSet<&'a str>) -> bool {
+    if let Some(source) = input.downcast_ref::<DataSourceExec>() {
+        let config = source.data_source().downcast_ref::<FileScanConfig>();
+        return config.is_some_and(|config| {
+            config
+                .file_groups
+                .iter()
+                .flat_map(|group| group.iter())
+                .all(|file| {
+                    let id = file.partition_values.first().and_then(scalar_file_id);
+                    ids.extend(id);
+                    id.is_some()
+                })
+        });
+    }
+    let children = input.children();
+    (input.is::<EmptyExec>() || !children.is_empty())
+        && children
+            .into_iter()
+            .all(|child| collect_file_ids(child, ids))
+}
+
 /// The scan file ID in the partition values of a child file.
 fn scalar_file_id(value: &ScalarValue) -> Option<&str> {
     match value {
@@ -286,6 +310,15 @@ impl DeltaScanExec {
             self.validate_dv_child_topology(&self.input)?;
         }
         Ok(())
+    }
+
+    /// The scan file IDs of the files that the input reads, or nothing if it reads something else.
+    ///
+    /// An engine that runs a plan in several tasks gives each of them a part of the input. The scan
+    /// still holds the state of all files that were planned.
+    pub(super) fn input_file_ids(&self) -> Option<HashSet<&str>> {
+        let mut ids = HashSet::new();
+        collect_file_ids(&self.input, &mut ids).then_some(ids)
     }
 
     /// The input in the form that another process can decode, see [`super::transport`].

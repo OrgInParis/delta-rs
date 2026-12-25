@@ -48,7 +48,7 @@ use crate::operations::{
 const MAGIC: &[u8] = b"DELTA-EXEC\0";
 
 /// Changes with every change of the format. Only the same version is decoded.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 
 #[derive(Serialize, Deserialize)]
 enum Operator {
@@ -575,7 +575,7 @@ mod tests {
             (MAGIC, "missing version"),
             (
                 &other_version,
-                "the plan has version 3 of the format, and this process has version 5",
+                "the plan has version 3 of the format, and this process has version 6",
             ),
             (&no_operator, "expected value at line 1 column 2"),
         ] {
