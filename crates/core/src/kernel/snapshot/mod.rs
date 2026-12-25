@@ -964,7 +964,7 @@ impl Snapshot {
         }
     }
 
-    async fn materialize_files_with_engine(
+    pub(crate) async fn materialize_files_with_engine(
         self: Arc<Self>,
         engine: Arc<dyn Engine>,
         materialized_seed: Option<&Arc<MaterializedFiles>>,

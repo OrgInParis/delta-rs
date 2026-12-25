@@ -636,6 +636,35 @@ impl DeltaScan {
         self
     }
 
+    /// This scan without the list of its files, which grows with the table.
+    ///
+    /// The scan still names the log files of its version. Any process that can read them gets the
+    /// same files when it plans the scan, or from [`Self::with_files`].
+    pub fn without_files(&self) -> Self {
+        let inner = Arc::clone(&self.snapshot.snapshot().inner);
+        self.with_snapshot(Snapshot::from_kernel_for_transport(inner).into())
+    }
+
+    /// This scan with the list of its files in memory, so that it reads the log only once however
+    /// often it is planned. The log is read through the object stores of `session`.
+    pub async fn with_files(&self, session: &dyn Session) -> Result<Self> {
+        self.ensure_read_ready(session)?;
+        let engine = DataFusionEngine::new_from_session(session);
+        let snapshot = Arc::new(self.snapshot.snapshot().clone());
+        let snapshot = snapshot.materialize_files_with_engine(engine, None).await?;
+        Ok(self.with_snapshot(snapshot.into()))
+    }
+
+    /// This scan over another state of the same snapshot. The rows of `seed_rows` are positions in
+    /// the old list of files, and the file selection covers them.
+    fn with_snapshot(&self, snapshot: SnapshotWrapper) -> Self {
+        Self {
+            snapshot,
+            seed_rows: None,
+            ..self.clone()
+        }
+    }
+
     fn validate_supported_reader_features(
         snapshot: &SnapshotWrapper,
     ) -> std::result::Result<(), TransactionError> {
@@ -907,9 +936,9 @@ mod tests {
         record_batch::RecordBatch,
     };
     use arrow_array::{
-        DictionaryArray, UInt16Array,
+        ArrayRef, DictionaryArray, UInt16Array,
         builder::{BinaryDictionaryBuilder, StringDictionaryBuilder},
-        types::UInt16Type,
+        types::{Int32Type, UInt16Type},
     };
     use datafusion::{
         catalog::Session,
@@ -922,7 +951,7 @@ mod tests {
         logical_expr::dml::InsertOp,
         physical_optimizer::pruning::PruningPredicateBuilder,
         physical_plan::{ExecutionPlanVisitor, collect_partitioned, visit_execution_plan},
-        prelude::{col, lit},
+        prelude::{SessionContext, col, lit},
     };
     use datafusion_datasource::file::FileSource as _;
     use datafusion_datasource::source::DataSourceExec;
@@ -932,13 +961,15 @@ mod tests {
     use std::{
         collections::BTreeSet,
         fs::File,
+        ops::Range,
+        path::Path,
         sync::{Arc, Mutex},
     };
     use url::Url;
 
     use super::*;
     use crate::{
-        assert_batches_sorted_eq,
+        DeltaTable, assert_batches_sorted_eq,
         delta_datafusion::{DeltaScanConfig, session::create_session},
         kernel::{
             Action, DataType, EagerSnapshot, PrimitiveType, ProtocolInner, Snapshot, StructField,
@@ -1761,6 +1792,91 @@ mod tests {
             "expected materialized snapshot scan to avoid log replay, got {replay_ops:?}",
         );
 
+        Ok(())
+    }
+
+    /// The rows of `scan` for a session that knows only the local file system, in the order of `id`.
+    async fn ids(scan: &DeltaScan) -> Result<Vec<i32>> {
+        let session = SessionContext::new();
+        session.register_table("t", Arc::new(scan.clone()))?;
+        let ids = session.sql("SELECT id FROM t ORDER BY id").await?;
+        let ids = ids.collect().await?;
+        let ids = ids.iter().map(|batch| {
+            let ids = batch.column(0).as_primitive::<Int32Type>();
+            ids.values().to_vec()
+        });
+        Ok(ids.collect::<Vec<_>>().concat())
+    }
+
+    /// A table in `directory` with a commit of one file for each of `ids`.
+    async fn table_of_files(directory: &Path, ids: Range<i32>) -> crate::DeltaResult<DeltaTable> {
+        let url = Url::from_directory_path(directory.canonicalize()?).unwrap();
+        let mut table = DeltaTable::try_from_url(url).await?;
+        for id in ids {
+            let id: ArrayRef = Arc::new(Int32Array::from(vec![id]));
+            table = table
+                .write([RecordBatch::try_from_iter([("id", id)])?])
+                .await?;
+        }
+        Ok(table)
+    }
+
+    async fn scan_of(table: &DeltaTable) -> Result<DeltaScan> {
+        let provider = table.table_provider().await?;
+        Ok(provider.downcast_ref::<DeltaScan>().unwrap().clone())
+    }
+
+    #[tokio::test]
+    async fn another_process_reads_the_file_list_of_the_same_version() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let table = table_of_files(directory.path(), 0..3).await?;
+        let scan = scan_of(&table).await?.with_seed_rows(vec![(0, 0)]);
+        let sent = serde_json::to_string(&scan.without_files())?;
+        // A later version adds a file and removes the others.
+        let row: ArrayRef = Arc::new(Int32Array::from(vec![7]));
+        let row = RecordBatch::try_from_iter([("id", row)])?;
+        table
+            .write([row])
+            .with_save_mode(SaveMode::Overwrite)
+            .await?;
+
+        let received: DeltaScan = serde_json::from_str(&sent)?;
+        assert_eq!(ids(&received).await?, [0, 1, 2]);
+
+        let session = SessionContext::new();
+        let loaded = received.with_files(&session.state()).await?;
+        // All of them read the log again, only `loaded` does not.
+        std::fs::remove_dir_all(directory.path().join("_delta_log"))?;
+        assert!(ids(&received).await.is_err());
+        assert!(received.with_files(&session.state()).await.is_err());
+        assert!(ids(&scan.without_files()).await.is_err());
+        assert_eq!(ids(&loaded).await?, [0, 1, 2]);
+        let again = loaded.with_files(&session.state()).await?;
+        assert_eq!(ids(&again).await?, [0, 1, 2]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_scan_without_its_files_has_the_size_of_its_log_files() -> TestResult {
+        let mut sizes = Vec::new();
+        for files in [20, 40] {
+            let directory = tempfile::tempdir()?;
+            let table = table_of_files(directory.path(), 0..files).await?;
+            crate::checkpoints::create_checkpoint(&table).await?;
+            let table = crate::open_table(table.table_url().clone()).await?;
+            let scan = scan_of(&table).await?;
+            let sent = |scan: &DeltaScan| serde_json::to_vec(scan).unwrap().len();
+            sizes.push((sent(&scan), sent(&scan.without_files())));
+        }
+        let [(few, few_unlisted), (many, many_unlisted)] = sizes[..] else {
+            unreachable!()
+        };
+        assert!(many > few + 20 * 500, "{few} to {many} bytes");
+        // The sizes and times of the log files are numbers of other lengths.
+        assert!(
+            many_unlisted.abs_diff(few_unlisted) < 100,
+            "{few_unlisted} to {many_unlisted} bytes"
+        );
         Ok(())
     }
 
